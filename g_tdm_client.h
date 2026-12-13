@@ -23,7 +23,24 @@ qboolean TDM_ParsePlayerConfigLine(char *line, int line_number, void *param);
 void TDM_PlayerConfigDownloaded(tdm_download_t *download, int code, byte *buff,
         int len);
 void TDM_PlayerNameChanged(edict_t *ent);
+edict_t *TDM_PlayerNameToEntity(const char *name);
 qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value);
+
+/**
+ * A new match: everyone may try join codes again.
+ */
+void TDM_ResetJoinCodeTries(void);
+
+/**
+ * This player identified on MegaHealth: put them back on the place they left
+ * by disconnecting, if there is one.
+ */
+void TDM_RejoinIdentified(edict_t *ent);
+
+/**
+ * Give a player who isn't connecting just now (TDM_SetupClient) their place back.
+ */
+qboolean TDM_RejoinSpectator(edict_t *ent, unsigned code);
 void TDM_SendPlayerStatusBar(edict_t *ent);
 void TDM_SendSpectatorStatusBar(edict_t *ent);
 void TDM_SetInitialItems(edict_t *ent);

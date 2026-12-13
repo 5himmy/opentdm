@@ -1,0 +1,22 @@
+// Example for a MegaHealth server ("make install" makes a server.cfg of it).
+// All settings: README.md and MEGAHEALTH.md.
+
+set hostname "My OpenTDM server"
+set maxclients 16
+
+// admin login in the game: admin <password>. Empty = nobody
+set g_admin_password ""
+
+// 0 = TDM, 1 = ITDM, 2 = 1v1. Players can vote for another one
+set g_gamemode 0
+// seconds
+set g_match_time 600
+
+// record every match, the demo is uploaded to the site
+set sv_mvd_enable 1
+
+// MegaHealth: paste the three lines here that the site showed you when you
+// registered the server. Keep the key secret. Empty = off, plain OpenTDM
+set mh_api_url ""
+set mh_api_key ""
+set mh_site_url ""

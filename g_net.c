@@ -176,6 +176,9 @@ netadr_t net_parseIP(const char *ip)
         address.type = NA_IP6;
         address.port = (uint16_t) atoi(delim + 2);
         addrlen = (int) (delim - (ip + 1));
+        if (addrlen < 0 || addrlen >= (int) sizeof(addr)) {
+            return address;
+        }
         memcpy(addr, ip + 1, addrlen);
         inet_pton(AF_INET6, addr, &addr6);
         memcpy(&address.ip.u8, &addr6.s6_addr, 16);
@@ -188,6 +191,9 @@ netadr_t net_parseIP(const char *ip)
         address.type = NA_IP;
         address.port = (uint16_t) atoi(delim + 1);
         addrlen = (int) (delim - ip);
+        if (addrlen < 0 || addrlen >= (int) sizeof(addr)) {
+            return address;
+        }
         memcpy(addr, ip, addrlen);
         inet_pton(AF_INET, addr, &addr6);
         memcpy(&address.ip.u8, &addr6.s6_addr, sizeof(in_addr_t));

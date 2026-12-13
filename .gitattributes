@@ -1,0 +1,2 @@
+# the commit for builds without git, see Makefile
+COMMIT export-subst

@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "g_local.h"
+#include "g_mh.h"
 #include "g_tdm.h"
 #include "g_svcmds.h"
 
@@ -143,23 +144,27 @@ char* TDM_SetColorText(char *buffer) {
 }
 
 /**
- *
+ * For variable server frames per second. The default FPS is 10 for backwards
+ * compatibility and the max value is 60. The limit is hard coded into q2pro,
+ * unsure about r1q2. To avoid funkyness with lower protocol clients at the
+ * same time as higher protocol clients with variable FPS, the rate must be
+ * a multiple of 10.
  */
 void TDM_SetFrameTime(void) {
     cvar_t *sv_fps;
 
-    sv_fps = gi.cvar("sv_fps", NULL, 0);
-    if (!sv_fps) {
-        FRAMETIME = 0.1f;
+    if ((game.server_features & GMF_VARIABLE_FPS) == 0) {
         SERVER_FPS = 10;
     } else {
-        FRAMETIME = 1.0f / sv_fps->value;
+        sv_fps = gi.cvar("sv_fps", "10", CVAR_LATCH);
         SERVER_FPS = (int) sv_fps->value;
     }
 
-    if ((int) (0.1f / FRAMETIME) == 0) {
+    if (SERVER_FPS % 10 != 0 || SERVER_FPS > 60) {
         gi.error("Invalid server FPS");
     }
+
+    FRAMETIME = 1.0f / SERVER_FPS;
 }
 
 /**
@@ -199,9 +204,8 @@ void TDM_ResetLevel(void) {
         return;
     }
 
-    //free up any stray ents
-    for (ent = g_edicts + 1 + game.maxclients;
-            ent < g_edicts + globals.num_edicts; ent++) {
+    // free up any stray ents
+    FOREACH_NONPLAYER_ENTITY(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -228,10 +232,10 @@ void TDM_ResetLevel(void) {
     ParseEntityString(true);
 
     // immediately droptofloor and setup removed items
-    for (ent = g_edicts + 1 + game.maxclients;
-            ent < g_edicts + globals.num_edicts; ent++) {
-        if (!ent->inuse)
+    FOREACH_NONPLAYER_ENTITY(ent) {
+        if (!ent->inuse) {
             continue;
+        }
 
         // add/remove items
         if (ent->item) {
@@ -436,19 +440,15 @@ void TDM_BeginMatch(void) {
 
     gi.bprintf(PRINT_HIGH, "Fight!\n");
 
-    // Send match start to web API
-    HTTP_PostMatchEvent("MATCH_START",
-                        current_matchinfo.match_id,
-                        match_rosters.team_a.names,
-                        match_rosters.team_b.names,
-                        0, 0, false);
+    // the match is live on the MegaHealth site from now on
+    MH_MatchStarted();
 
     //should already be 0, check this is needed
     teaminfo[TEAM_A].score = teaminfo[TEAM_B].score = 0;
 
     //psuedo-kill everyone first to prevent the spawnspot selection from being able to be controlled
     //by positioning in warmup and also possible telefrag conditions
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse)
             continue;
 
@@ -464,10 +464,10 @@ void TDM_BeginMatch(void) {
     }
 
     //put everyone in the server and go!
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
-        if (!ent->inuse)
+    FOREACH_CLIENT(ent) {
+        if (!ent->inuse) {
             continue;
-
+        }
         if (ent->client->pers.team) {
             respawn(ent);
         }
@@ -1044,11 +1044,40 @@ team_roster_t* TDM_GetTeamBRoster(void)
 }
 
 /**
+ * Replace what can't be in a demo name. It ends up in a file name and in a
+ * console command, where q2pro expands $name to that cvar's value: the demo
+ * was then saved under another name than the one we rename and upload.
+ */
+static void TDM_CleanDemoName(char *s) {
+    for (; *s; s++) {
+        if (*s <= ' ' || *s > '~' || strchr("\\\":*/?<>|$;", *s)) {
+            *s = '_';
+        }
+    }
+}
+
+/**
+ * Players part of a demo name: "_a_b_vs_c_d", or just "_6v6" when the names
+ * would make the path longer than q2pro can open.
+ */
+static void TDM_DemoPlayers(char *out, size_t out_size) {
+    const team_roster_t *a = &match_rosters.team_a, *b = &match_rosters.team_b;
+
+    out[0] = '\0';
+    if (!a->names_underscore[0] || !b->names_underscore[0]) {
+        return;
+    }
+    if (strlen(a->names_underscore) + strlen(b->names_underscore) > MAX_DEMO_PLAYERS_LENGTH) {
+        Com_sprintf(out, out_size, "_%dv%d", a->count, b->count);
+    } else {
+        Com_sprintf(out, out_size, "_%s_vs_%s", a->names_underscore, b->names_underscore);
+    }
+}
+
+/**
  * Generate demo filename with team rosters
  */
 const char* TDM_MakeDemoName(edict_t *ent) {
-    int i;
-    size_t len;
     struct tm *ts;
     time_t t;
     cvar_t *demohostname;
@@ -1060,13 +1089,7 @@ const char* TDM_MakeDemoName(edict_t *ent) {
         TDM_BuildRosters();
 
     // Build player string for filename using underscore format
-    if (match_rosters.team_a.names_underscore[0] &&
-        match_rosters.team_b.names_underscore[0])
-    {
-        Com_sprintf(players_string, sizeof(players_string), "_%s_vs_%s",
-                    match_rosters.team_a.names_underscore,
-                    match_rosters.team_b.names_underscore);
-    }
+    TDM_DemoPlayers(players_string, sizeof(players_string));
 
     demohostname = gi.cvar("g_demo_hostname", "noname", 0);
 
@@ -1081,16 +1104,7 @@ const char* TDM_MakeDemoName(edict_t *ent) {
             level.mapname,
             ent->client->pers.netname);
 
-    // filter not allowed characters
-    len = strlen(string);
-
-    for (i = 0; i < len; i++) {
-        if ((string[i] < '!' && string[i] > '~') || string[i] == '\\'
-                || string[i] == '\"' || string[i] == ':' || string[i] == '*'
-                || string[i] == '/' || string[i] == '?' || string[i] == '>'
-                || string[i] == '<' || string[i] == '|' || string[i] == ' ')
-            string[i] = '_';
-    }
+    TDM_CleanDemoName(string);
 
     return string;
 }
@@ -1099,8 +1113,6 @@ const char* TDM_MakeDemoName(edict_t *ent) {
  * Generate server/MVD demo filename with team rosters
  */
 char* TDM_MakeServerDemoName(void) {
-    int i;
-    size_t len;
     struct tm *ts;
     time_t t;
     cvar_t *demohostname;
@@ -1112,13 +1124,7 @@ char* TDM_MakeServerDemoName(void) {
         TDM_BuildRosters();
 
     // Build player string for filename using underscore format
-    if (match_rosters.team_a.names_underscore[0] &&
-        match_rosters.team_b.names_underscore[0])
-    {
-        Com_sprintf(players_string, sizeof(players_string), "_%s_vs_%s",
-                    match_rosters.team_a.names_underscore,
-                    match_rosters.team_b.names_underscore);
-    }
+    TDM_DemoPlayers(players_string, sizeof(players_string));
 
     demohostname = gi.cvar("g_demo_hostname", "noname", 0);
 
@@ -1132,17 +1138,7 @@ char* TDM_MakeServerDemoName(void) {
             players_string,
             level.mapname);
 
-    // filter not allowed characters
-    len = strlen(string);
-
-    for (i = 0; i < len; i++) {
-        if ((string[i] < '!' && string[i] > '~') || string[i] == '\\'
-                || string[i] == '\"' || string[i] == ':' || string[i] == '*'
-                || string[i] == '/' || string[i] == '?' || string[i] == '>'
-                || string[i] == '<' || string[i] == '|' || string[i] == ' ') {
-            string[i] = '_';
-        }
-    }
+    TDM_CleanDemoName(string);
 
     return string;
 }
@@ -1203,8 +1199,7 @@ void TDM_BeginCountdown(void) {
             + SECS_TO_FRAMES(g_match_countdown->value);
 
     // force players to record
-    for (client = g_edicts + 1; client <= g_edicts + game.maxclients;
-            client++) {
+    FOREACH_CLIENT(client) {
         if (client->inuse && client->client->pers.team
                 && (g_force_record->value == 1
                         || client->client->pers.config.auto_record
@@ -1217,19 +1212,49 @@ void TDM_BeginCountdown(void) {
 }
 
 /**
+ * The match is over: shuffle current stats to old and cleanup any players who
+ * never reconnected.
+ */
+static void TDM_KeepOldMatch(void) {
+    int i;
+
+    if (!current_matchinfo.teamplayers) {
+        return;
+    }
+    if (old_matchinfo.teamplayers) {
+        gi.TagFree(old_matchinfo.teamplayers);
+    }
+
+    old_matchinfo = current_matchinfo;
+
+    for (i = 0; i < old_matchinfo.num_teamplayers; i++) {
+        if (old_matchinfo.teamplayers[i].saved_client) {
+            gi.TagFree(old_matchinfo.teamplayers[i].saved_client);
+            gi.TagFree(old_matchinfo.teamplayers[i].saved_entity);
+
+            old_matchinfo.teamplayers[i].saved_entity = NULL;
+            old_matchinfo.teamplayers[i].saved_client = NULL;
+        }
+
+        //update matchinfo pointer
+        old_matchinfo.teamplayers[i].matchinfo = &old_matchinfo;
+    }
+
+    memset(&current_matchinfo, 0, sizeof(current_matchinfo));
+}
+
+/**
  * Intermission timer expired or all clients are ready. Reset for another game.
  */
 void TDM_EndIntermission(void) {
     edict_t *client;
-    int i;
 
     //for bugs
     gi.bprintf(PRINT_CHAT,
             "Please report issues at https://github.com/packetflinger/opentdm\n");
 
     // stop demo recording if we enforce it
-    for (client = g_edicts + 1; client <= g_edicts + game.maxclients;
-            client++) {
+    FOREACH_CLIENT(client) {
         if (!client->inuse) {
             continue;
         }
@@ -1246,37 +1271,13 @@ void TDM_EndIntermission(void) {
 
     game.match_count++;
 
-    //shuffle current stats to old and cleanup any players who never reconnected
-    if (current_matchinfo.teamplayers) {
-        if (old_matchinfo.teamplayers)
-            gi.TagFree(old_matchinfo.teamplayers);
-
-        current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
-        current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
-
-        old_matchinfo = current_matchinfo;
-
-        current_matchinfo.teamplayers = NULL;
-        current_matchinfo.num_teamplayers = 0;
-
-        for (i = 0; i < old_matchinfo.num_teamplayers; i++) {
-            if (old_matchinfo.teamplayers[i].saved_client) {
-                gi.TagFree(old_matchinfo.teamplayers[i].saved_client);
-                gi.TagFree(old_matchinfo.teamplayers[i].saved_entity);
-
-                old_matchinfo.teamplayers[i].saved_entity = NULL;
-                old_matchinfo.teamplayers[i].saved_client = NULL;
-            }
-
-            //update matchinfo pointer
-            old_matchinfo.teamplayers[i].matchinfo = &old_matchinfo;
-        }
-
-        memset(&current_matchinfo, 0, sizeof(current_matchinfo));
-    } else {
+    if (!current_matchinfo.teamplayers) {
         TDM_Error(
                 "TDM_EndIntermission: We should have current_teamplayers but we don't!");
     }
+    current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
+    current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
+    TDM_KeepOldMatch();
 
     level.match_score_end_framenum = 0;
     TDM_ResetGameState();
@@ -1295,8 +1296,7 @@ void TDM_BeginIntermission(void) {
             + SECS_TO_FRAMES(g_intermission_time->value);
 
     // remove any weapons or similar stuff still in flight
-    for (ent = g_edicts + game.maxclients + 1;
-            ent < g_edicts + globals.num_edicts; ent++) {
+    FOREACH_NONPLAYER_ENTITY(ent) {
         if ((ent->owner && ent->owner->client) || ent->enttype == ENT_GHOST) {
             G_FreeEdict(ent);
         }
@@ -1329,8 +1329,7 @@ void TDM_BeginIntermission(void) {
     strcpy(current_matchinfo.scoreboard_string, TDM_ScoreBoardString(NULL));
 
     // move all clients to the intermission point
-    for (client = g_edicts + 1; client <= g_edicts + game.maxclients;
-            client++) {
+    FOREACH_CLIENT(client) {
         if (!client->inuse) {
             continue;
         }
@@ -1340,8 +1339,7 @@ void TDM_BeginIntermission(void) {
 
     // disable chasecams after moving clients to intermission, that way the scoreboard
     // will remember who was chasing who.
-    for (client = g_edicts + 1; client <= g_edicts + game.maxclients;
-            client++) {
+    FOREACH_CLIENT(client) {
         if (!client->inuse) {
             continue;
         }
@@ -1356,96 +1354,65 @@ void TDM_BeginIntermission(void) {
 }
 
 /**
- * Print match end announcement with player names and scores
+ * A match is running (playing, overtime, sudden death or timeout).
  */
-void TDM_PrintMatchEnd(void)
-{
-    int score_a = teaminfo[TEAM_A].score;
-    int score_b = teaminfo[TEAM_B].score;
-    qboolean forfeit = false;
-    int winner = 0;
-
-    // Check for forfeit (team with no players)
-    if (teaminfo[TEAM_A].players == 0 && teaminfo[TEAM_B].players == 0)
-    {
-        // Match canceled - no announcement needed, handled elsewhere
-        HTTP_PostMatchEvent("MATCH_ENDED",
-                        current_matchinfo.match_id,
-                        match_rosters.team_a.names,
-                        match_rosters.team_b.names,
-                        teaminfo[TEAM_A].score,
-                        teaminfo[TEAM_B].score,
-                        forfeit);
-        return;
-    }
-    else if (teaminfo[TEAM_A].players == 0)
-    {
-        winner = TEAM_B;
-        forfeit = true;
-    }
-    else if (teaminfo[TEAM_B].players == 0)
-    {
-        winner = TEAM_A;
-        forfeit = true;
-    }
-
-    if (forfeit)
-    {
-        // Forfeit win
-        if (winner == TEAM_A)
-        {
-            gi.bprintf(PRINT_HIGH, "MATCH_ENDED: %s wins %d to %d by forfeit against %s\n",
-                       match_rosters.team_a.names,
-                       score_a,
-                       score_b,
-                       match_rosters.team_b.names);
-        }
-        else
-        {
-            gi.bprintf(PRINT_HIGH, "MATCH_ENDED: %s wins %d to %d by forfeit against %s\n",
-                       match_rosters.team_b.names,
-                       score_b,
-                       score_a,
-                       match_rosters.team_a.names);
-        }
-    }
-    else if (score_a > score_b)
-    {
-        // Team A wins
-        gi.bprintf(PRINT_HIGH, "MATCH_ENDED: %s wins %d to %d against %s\n",
-                   match_rosters.team_a.names,
-                   score_a,
-                   score_b,
-                   match_rosters.team_b.names);
-    }
-    else if (score_b > score_a)
-    {
-        // Team B wins
-        gi.bprintf(PRINT_HIGH, "MATCH_ENDED: %s wins %d to %d against %s\n",
-                   match_rosters.team_b.names,
-                   score_b,
-                   score_a,
-                   match_rosters.team_a.names);
-    }
-    else
-    {
-        // Tie
-        gi.bprintf(PRINT_HIGH, "MATCH_ENDED: %s ties %d to %d with %s\n",
-                   match_rosters.team_a.names,
-                   score_a,
-                   score_b,
-                   match_rosters.team_b.names);
-    }
-
+static qboolean TDM_MatchInProgress(void) {
+    return tdm_match_status >= MM_PLAYING && tdm_match_status < MM_SCOREBOARD;
 }
 
 /**
- * A match has ended through some means.
- * Overtime / SD is handled in CheckTimes.
+ * Send the stats of a match that ends without a result, with the score so far.
  */
-void TDM_EndMatch(void) {
+void TDM_ReportUnfinished(const char *status) {
+    current_matchinfo.winning_team = TEAM_SPEC;
+    current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
+    current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
+    HTTP_PostMatchEndWithStats(&current_matchinfo, false, status);
+}
+
+/**
+ * The map is about to change while a match is running (admin changemap,
+ * map / gamemap from the server console or rcon), or the game state is reset
+ * under it (mode / config change). TDM_EndMatch can't be used here because
+ * its intermission would override the requested map, so only send the stats
+ * as "aborted" and close the demo.
+ */
+void TDM_AbortMatchForMapChange(void) {
+    if (!TDM_MatchInProgress()) {
+        return;
+    }
+
+    TDM_ReportUnfinished("aborted");
+
+    TDM_CloseMatchMVD();
+
+    // the match is over, don't send it again when the new map loads
+    tdm_match_status = MM_SCOREBOARD;
+
+    // for "oldscores", there is no intermission to take it
+    strcpy(current_matchinfo.scoreboard_string, TDM_ScoreBoardString(NULL));
+}
+
+/**
+ * The game is shutting down (quit, killserver) while a match is running:
+ * end it as "shutdown" so the site knows it isn't played anymore.
+ */
+void TDM_EndMatchForShutdown(void) {
+    if (!TDM_MatchInProgress()) {
+        return;
+    }
+    TDM_ReportUnfinished("shutdown");
+    tdm_match_status = MM_SCOREBOARD;
+}
+
+/**
+ * The running match is over. aborted: without a result, nobody wins or loses.
+ */
+static void TDM_FinishMatch(qboolean aborted) {
     int winner;
+    int loser;
     qboolean forfeit;
+    const char *status;
     edict_t *ent;
 
     //cancel any mid-game vote (restart, etc)
@@ -1455,7 +1422,7 @@ void TDM_EndMatch(void) {
     tdm_match_status = MM_SCOREBOARD;
 
     //show stats
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (ent->inuse && ent->client->pers.team) {
             if (!ent->client->resp.teamplayerinfo) {
                 TDM_Error("TDM_EndMatch: Missing teamplayerinfo for client %d",
@@ -1466,42 +1433,82 @@ void TDM_EndMatch(void) {
     }
 
     winner = 0;
+    loser = 0;
     forfeit = false;
+    status = "completed";
 
-    if (teaminfo[TEAM_A].players == 0 && teaminfo[TEAM_B].players == 0) {
+    if (aborted) {
+        status = "aborted";
+        gi.bprintf(PRINT_HIGH, "Match aborted at %d to %d, no result.\n",
+                teaminfo[TEAM_A].score, teaminfo[TEAM_B].score);
+    } else if (teaminfo[TEAM_A].players == 0 && teaminfo[TEAM_B].players == 0) {
         winner = TEAM_SPEC;
+        loser = TEAM_SPEC;
+        status = "canceled";
         gi.bprintf(PRINT_HIGH, "Match canceled, no players remaining.\n");
-        current_matchinfo.winning_team = winner;
-        current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
-        current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
-        HTTP_PostMatchEndWithStats(&current_matchinfo, forfeit);
     } else if (teaminfo[TEAM_A].players == 0) {
         winner = TEAM_B;
+        loser = TEAM_A;
         forfeit = true;
+        status = "forfeit";
     } else if (teaminfo[TEAM_B].players == 0) {
         winner = TEAM_A;
+        loser = TEAM_B;
         forfeit = true;
+        status = "forfeit";
     } else if (teaminfo[TEAM_A].score > teaminfo[TEAM_B].score) {
         winner = TEAM_A;
+        loser = TEAM_B;
     } else if (teaminfo[TEAM_B].score > teaminfo[TEAM_A].score) {
         winner = TEAM_B;
+        loser = TEAM_A;
+    } else {
+        gi.bprintf(PRINT_HIGH, "Tie game, %d to %d.\n", teaminfo[TEAM_A].score,
+                teaminfo[TEAM_A].score);
     }
 
-    // Print match end announcement with player names
-    TDM_PrintMatchEnd();
+    if (winner) {
+        if (forfeit) {
+            gi.bprintf(PRINT_HIGH, "Match ended.\n");
+            gi.bprintf(PRINT_HIGH, "%s wins by forfeit!\n",
+                    teaminfo[winner].name);
+        } else {
+            gi.bprintf(PRINT_HIGH, "Timelimit hit. Match ended.\n");
+            gi.bprintf(PRINT_HIGH, "%s wins, %d to %d.\n",
+                    teaminfo[winner].name, teaminfo[winner].score,
+                    teaminfo[loser].score);
+        }
+    }
 
     current_matchinfo.winning_team = winner;
     current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
     current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
 
     // Send full match stats to web API
-    HTTP_PostMatchEndWithStats(&current_matchinfo, forfeit);
+    HTTP_PostMatchEndWithStats(&current_matchinfo, forfeit, status);
 
     level.timeout_end_framenum = 0;
     level.match_resume_framenum = 0;
     level.match_end_framenum = 0;
 
     TDM_BeginIntermission();
+}
+
+/**
+ * A match has ended through some means.
+ * Overtime / SD is handled in CheckTimes.
+ */
+void TDM_EndMatch(void) {
+    TDM_FinishMatch(false);
+}
+
+/**
+ * End the running match without a result (vote abort, admin break). Players
+ * still get the normal end of match screen, the stats go out with status
+ * "aborted".
+ */
+void TDM_AbortMatch(void) {
+    TDM_FinishMatch(true);
 }
 
 /**
@@ -1538,7 +1545,7 @@ void TDM_NagUnreadyPlayers(void) {
 
     len = 0;
     message[0] = '\0';
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -1575,12 +1582,12 @@ void TDM_FixDeltaAngles(void) {
     int i;
     edict_t *ent;
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
 
-        //set the delta angle
+        // set the delta angle
         for (i = 0; i < 3; i++) {
             ent->client->ps.pmove.delta_angles[i] = ANGLE2SHORT(
                     ent->client->v_angle[i] - ent->client->resp.cmd_angles[i]);
@@ -1632,6 +1639,22 @@ void TDM_UpdateServerInfo(void) {
 void TDM_CheckTimes(void) {
     edict_t *ent;
     int vote_yes, vote_no;
+
+    // count how long each player has been on their team during live play
+    if ((tdm_match_status == MM_PLAYING || tdm_match_status == MM_OVERTIME
+            || tdm_match_status == MM_SUDDEN_DEATH)
+            && current_matchinfo.teamplayers) {
+        int i;
+        teamplayer_t *tp;
+
+        for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
+            tp = &current_matchinfo.teamplayers[i];
+            if (tp->client && tp->client->inuse
+                    && tp->client->client->pers.team == tp->team) {
+                tp->played_frames++;
+            }
+        }
+    }
 
     if (tdm_match_status < MM_PLAYING && level.match_start_framenum) {
         int remaining;
@@ -1737,8 +1760,7 @@ void TDM_CheckTimes(void) {
         if (remaining == SECS_TO_FRAMES (g_intermission_time->value) - 5) {
             edict_t *client;
 
-            for (client = g_edicts + 1; client <= g_edicts + game.maxclients;
-                    client++) {
+            FOREACH_CLIENT(client) {
                 if (!client->inuse) {
                     continue;
                 }
@@ -1762,7 +1784,7 @@ void TDM_CheckTimes(void) {
         if (level.framenum == vote.end_frame) {
             // end of vote, compare yes/no and ignore non-voters and ratio
             vote_yes = vote_no = 0;
-            for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+            FOREACH_CLIENT(ent) {
                 if (ent->client->resp.vote == VOTE_YES) {
                     vote_yes++;
                     continue;
@@ -1790,7 +1812,7 @@ void TDM_CheckTimes(void) {
             && teaminfo[TEAM_A].players == 0 && teaminfo[TEAM_B].players == 0) {
         qboolean reset = true;
 
-        for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+        FOREACH_CLIENT(ent) {
             if (!ent->client) {
                 continue;
             }
@@ -1810,12 +1832,12 @@ void TDM_CheckTimes(void) {
         }
     }
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
 
-        //r1: only show motd once per connect, not on level change
+        // only show motd once per connect, not on level change
         if (!ent->client->pers.shown_motd && !ent->client->showmotd
                 && level.framenum - ent->client->resp.enterframe
                         == SECS_TO_FRAMES(10)) {
@@ -1844,7 +1866,7 @@ void TDM_CheckMatchStart(void) {
     ready[TEAM_A] = ready[TEAM_B] = 0;
     total_ready = total_players = 0;
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -1901,7 +1923,7 @@ void TDM_CheckMatchStart(void) {
             tdm_match_status = MM_WARMUP;
 
             // stop everyone from recording
-            for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+            FOREACH_CLIENT(ent) {
                 if (ent->inuse && ent->client->pers.team
                         && (g_force_record->value == 1
                                 || ent->client->pers.config.auto_record
@@ -1962,7 +1984,7 @@ int LookupPlayer(const char *match, edict_t **out, edict_t *ent) {
         Q_strncpy(lowermatch, match, sizeof(lowermatch) - 1);
         Q_strlwr(lowermatch);
 
-        for (p = g_edicts + 1; p <= g_edicts + game.maxclients; p++) {
+        FOREACH_CLIENT(p) {
             if (!p->inuse) {
                 continue;
             }
@@ -2094,7 +2116,7 @@ void TDM_UpdateTeamNames(void) {
         return;
     }
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -2219,7 +2241,7 @@ void CountPlayers(void) {
         teaminfo[i].players = 0;
     }
     total = 0;
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (ent->inuse) {
             if (!ent->client->pers.mvdclient) {
                 teaminfo[ent->client->pers.team].players++;
@@ -2324,7 +2346,7 @@ void UpdateTeamMenu(void) {
     sprintf(openTDMBanner, "*Quake II - OpenTDM (%s)",
             gameString[(int) g_gamemode->value]);
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (ent->inuse) {
             UpdatePlayerTeamMenu(ent);
         }
@@ -2631,9 +2653,9 @@ void TDM_RecordMVD(void) {
  * Stop recording a multi-view demo
  */
 void TDM_StopMVD(void) {
-    cvar_t *mod;
-    char *cur;
-    char *final;
+    cvar_t *mod = NULL;
+    char cur[MH_MAX_PATH];
+    char final[MH_MAX_PATH];
     server_demo_t *d;
 
     if (!game.mvd.recording) {
@@ -2643,13 +2665,27 @@ void TDM_StopMVD(void) {
     d = &game.mvd;
     gi.cprintf(NULL, PRINT_HIGH, "Stopping MVD\n");
     gi.AddCommandString("mvdstop\n");
-    mod = gi.cvar("game", "baseq2", 0);
-    cur = va("%s/demos/%s.mvd2%s", mod->string, d->tempname,
-            (d->compressed) ? ".gz" : "");
-    final = va("%s/demos/%s.mvd2%s", mod->string, d->filename,
-            (d->compressed) ? ".gz" : "");
+    // q2pro writes demos under homedir when it is set, not under the
+    // current directory
+    (void)mod;
+    Com_sprintf(cur, sizeof(cur), "%s/demos/%s.mvd2%s", MH_GameDir(),
+            d->tempname, (d->compressed) ? ".gz" : "");
+    Com_sprintf(final, sizeof(final), "%s/demos/%s.mvd2%s", MH_GameDir(),
+            d->filename, (d->compressed) ? ".gz" : "");
+    // renaming the open file is fine on POSIX: q2pro keeps writing to it
     rename(cur, final);
+    MH_QueueDemoUpload(final, current_matchinfo.match_id);
     memset(&game.mvd, 0x0, sizeof(server_demo_t));
+}
+
+/**
+ * The match is over for good: close its demo, if it is still recording, and
+ * forget the match id, so a demo started later (a countdown that gets
+ * cancelled) isn't uploaded as this match's.
+ */
+void TDM_CloseMatchMVD(void) {
+    TDM_StopMVD();
+    current_matchinfo.match_id[0] = '\0';
 }
 
 /**
@@ -2670,8 +2706,24 @@ void TDM_DeleteMVD(char *name) {
 void TDM_ResetGameState(void) {
     edict_t *ent;
 
+    // a match still running here would vanish without an end
+    TDM_AbortMatchForMapChange();
+
+    // map changed during the end of match screen or a countdown
+    TDM_CloseMatchMVD();
+
+    // a match that was cut off has no intermission that does it
+    TDM_KeepOldMatch();
+
     level.tdm_pseudo_1v1mode = false;
     level.match_start_framenum = 0;
+    // a match that was cut off leaves these set: in warmup they would end or
+    // resume a match that isn't there
+    level.match_end_framenum = 0;
+    level.match_resume_framenum = 0;
+    level.match_score_end_framenum = 0;
+    level.timeout_end_framenum = 0;
+    level.tdm_timeout_caller = NULL;
     level.warmup_start_framenum = level.framenum;
 
     tdm_match_status = MM_WARMUP;
@@ -2694,9 +2746,9 @@ void TDM_ResetGameState(void) {
 
     TDM_UpdateTeamNames();
 
-    //note, this block of code only runs on a reset from the same map. a map change
-    //will have every client ->inuse false until they are reconnected.
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    // Note, this block of code only runs on a reset from the same map. A map
+    // change will have every client->inuse false until they are reconnected.
+    FOREACH_CLIENT(ent) {
         if (ent->inuse) {
             ent->client->resp.last_command_frame = 0;
             ent->client->resp.last_invited_by = NULL;
@@ -2722,15 +2774,23 @@ void TDM_ResetGameState(void) {
     CountPlayers();
     UpdateTeamMenu();
 
+    // only now that everybody is back: it can make someone else captain
+    FOREACH_CLIENT(ent) {
+        if (ent->inuse) {
+            MH_CheckTeam(ent);
+        }
+    }
+
     //show menu for players in spec
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (ent->inuse && !ent->client->pers.team) {
             TDM_ShowTeamMenu(ent);
         }
     }
 
-    //re-resolve otdm server in case of DNS change
+    //re-resolve the servers in case of DNS change
     HTTP_ResolveOTDMServer();
+    MH_ResolveSite();
 }
 
 /**
@@ -2791,30 +2851,32 @@ void TDM_Init(void) {
 }
 
 /**
- * Setup teamskin/enemyskin configstrings.
+ * Setup teamskin/enemyskin configstrings. Send subject's skin to recip. If
+ * subject is null, send all players skins to recip.
+ *
+ * Player skins are already sent to everyone as they join the server, or as
+ * part of a userinfo update, this is for players who specify team and/or enemy
+ * skins explicitly. This is called as players join and part teams.
  */
-void TDM_SetTeamSkins(edict_t *cl, edict_t *target_to_set_skins_for) {
+void TDM_SetTeamSkins(edict_t *recip, edict_t *subject) {
     edict_t *ent;
     const char *teamskin, *enemyskin;
 
-    //not using teamskins
-    if (!cl->client->pers.config.teamskin[0]
-            && !cl->client->pers.config.enemyskin[0]) {
+    // not using teamskins
+    if (!recip->client->pers.config.teamskin[0] && !recip->client->pers.config.enemyskin[0]) {
         return;
     }
 
-    teamskin = cl->client->pers.config.teamskin;
-    enemyskin = cl->client->pers.config.enemyskin;
+    teamskin = recip->client->pers.config.teamskin;
+    enemyskin = recip->client->pers.config.enemyskin;
 
     if (!enemyskin[0]) {
-        //don't care about enemyskin
         if (!strcmp(teamskin, g_team_a_skin->string)) {
             enemyskin = g_team_b_skin->string;
         } else {
             enemyskin = g_team_a_skin->string;
         }
     } else if (!teamskin[0]) {
-        //don't care about teamskin
         if (!strcmp(enemyskin, g_team_a_skin->string)) {
             teamskin = g_team_b_skin->string;
         } else {
@@ -2822,8 +2884,9 @@ void TDM_SetTeamSkins(edict_t *cl, edict_t *target_to_set_skins_for) {
         }
     }
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
-        if (target_to_set_skins_for && ent != target_to_set_skins_for) {
+    FOREACH_CLIENT(ent) {
+        // subject isn't null, so skip over everyone else
+        if (subject && ent != subject) {
             continue;
         }
 
@@ -2835,33 +2898,32 @@ void TDM_SetTeamSkins(edict_t *cl, edict_t *target_to_set_skins_for) {
             gi.WriteByte(SVC_CONFIGSTRING);
             gi.WriteShort(CS_PLAYERSKINS + (ent - g_edicts) - 1);
 
-            //spectators get team A as teamskin, team B as enemyskin
-            if (ent->client->pers.team == cl->client->pers.team
-                    || (cl->client->pers.team == TEAM_SPEC
-                            && ent->client->pers.team == TEAM_A)) {
-                gi.WriteString(
-                        va("%s\\%s", ent->client->pers.netname, teamskin));
+            // spectators get team A as teamskin, team B as enemyskin
+            if (ent->client->pers.team == recip->client->pers.team || (recip->client->pers.team == TEAM_SPEC && ent->client->pers.team == TEAM_A)) {
+                gi.WriteString(va("%s\\%s", ent->client->pers.netname, teamskin));
             } else {
-                gi.WriteString(
-                        va("%s\\%s", ent->client->pers.netname, enemyskin));
+                gi.WriteString(va("%s\\%s", ent->client->pers.netname, enemyskin));
             }
-            gi.unicast(cl, true);
+            gi.unicast(recip, true);
         }
     }
 }
 
 /**
+ * Tell all players what subject's skin is based on their team membership. If
+ * subject is null, tell everyone what everyone else's skin is based on teams.
  *
+ * If subject is on a team and has teamskin/enemyskin set in their config, the
+ * appropriate skins are sent regardless of the team defaults.
  */
-void TDM_SetAllTeamSkins(edict_t *target_to_set_skins_for) {
+void TDM_SetAllTeamSkins(edict_t *subject) {
     edict_t *ent;
 
-    //now reset anyone who had teamskin/enemyskin set. ew.
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
-        TDM_SetTeamSkins(ent, target_to_set_skins_for);
+        TDM_SetTeamSkins(ent, subject);
     }
 }
 
@@ -2890,7 +2952,7 @@ void TDM_SetSkins(void) {
 
         Q_strncpy(teaminfo[i].skin, newskin, sizeof(teaminfo[i].skin) - 1);
 
-        for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+        FOREACH_CLIENT(ent) {
             if (!ent->inuse) {
                 continue;
             }
@@ -3155,7 +3217,7 @@ void TDM_Error(const char *fmt, ...) {
             vote.initiator ? (int) (vote.initiator - g_edicts) : 0);
 
     gi.dprintf("Client dump:\n");
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -3294,8 +3356,7 @@ void TDM_UpdateSpectator(edict_t *ent) {
     int score = -999;
     edict_t *target = NULL, *tmp = NULL;
 
-    for (target = g_edicts + 1; target <= g_edicts + game.maxclients;
-            target++) {
+    FOREACH_CLIENT(target) {
         // skip if client is not a player or we are not allowed to spectate his team and we are not an admin
         if (!target->inuse || !target->client->pers.team
                 || (teaminfo[target->client->pers.team].speclocked
@@ -3343,7 +3404,7 @@ void TDM_UpdateSpectatorsOnEvent(int spec_mode, edict_t *target,
 
     // calculate the top fragger
     if (spec_mode == SPEC_KILLER) {
-        for (e = g_edicts + 1; e <= g_edicts + game.maxclients; e++) {
+        FOREACH_CLIENT(e) {
             if (!e->inuse || !e->client->pers.team) {
                 continue;
             }
@@ -3362,7 +3423,7 @@ void TDM_UpdateSpectatorsOnEvent(int spec_mode, edict_t *target,
         }
     }
 
-    for (e = g_edicts + 1; e <= g_edicts + game.maxclients; e++) {
+    FOREACH_CLIENT(e) {
         // we are looking for a spectator who wants an auto-followed POV
         if (!e->inuse || e->client->pers.team
                 || e->client->resp.spec_mode == SPEC_NONE) {
@@ -3650,4 +3711,38 @@ void TDM_AsciiToConsole(char *out, char *in) {
     }
 
     out[i] = '\0';
+}
+
+/**
+ * Send all team member skins to a new spectator if they have teamskin or
+ * enemyskin enabled. Send the default skins since neither team is an
+ * enemy or friendly
+ */
+void TDM_ResetTeamSkinsForSpecs(edict_t *spec) {
+    edict_t *ent;
+    char *skin;
+
+    if (TEAM(spec) != TEAM_SPEC) {
+        return;
+    }
+    if (!spec->client->pers.config.teamskin[0] && !spec->client->pers.config.enemyskin[0]) {
+        return;
+    }
+
+    FOREACH_CLIENT(ent) {
+        if (TEAM(ent) == TEAM_SPEC) {
+            continue;
+        }
+        gi.WriteByte(SVC_CONFIGSTRING);
+        gi.WriteShort(CS_PLAYERSKINS + (ent - g_edicts) - 1);
+
+        if (TEAM(ent) == TEAM_A) {
+            skin = g_team_a_skin->string;
+        } else {
+            skin = g_team_b_skin->string;
+        }
+
+        gi.WriteString(va("%s\\%s", NAME(ent), skin));
+        gi.unicast(spec, true);
+    }
 }

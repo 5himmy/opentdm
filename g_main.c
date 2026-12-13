@@ -19,6 +19,8 @@
  */
 
 #include "g_local.h"
+#include "g_mh.h"
+#include "g_tdm.h"
 
 game_locals_t game;
 level_locals_t level;
@@ -128,7 +130,6 @@ cvar_t *g_http_debug;
 
 cvar_t *g_http_path;
 cvar_t *g_http_domain;
-cvar_t *g_api_url;
 
 cvar_t *g_playerconfig_enabled;
 
@@ -187,6 +188,13 @@ char* TDM_MakeServerDemoName(void);
  */
 void ShutdownGame(void) {
     gi.dprintf("==== ShutdownGame ====\n");
+    // a running match must not vanish: end it and try to tell the site now
+    TDM_EndMatchForShutdown();
+    // q2pro has closed the demo by now: queue it, it is uploaded after the
+    // next start (also when we quit during the end of match screen)
+    TDM_CloseMatchMVD();
+    MH_Shutdown();
+    HTTP_Shutdown();
     gi.cvar_forceset("g_features", "0");
     gi.FreeTags(TAG_LEVEL);
     gi.FreeTags(TAG_GAME);
@@ -483,6 +491,7 @@ void G_RunFrame(void) {
     }
 
     HTTP_RunDownloads();
+    MH_RunFrame();
     TDM_UpdateConfigStrings(false);
     TDM_CheckTimes();
     ClientEndServerFrames();    // build the playerstate_t for all players

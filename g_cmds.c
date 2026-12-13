@@ -20,6 +20,7 @@
 #include "g_local.h"
 #include "m_player.h"
 #include "g_tdm_votemenu.h"
+#include "g_mh.h"
 
 qboolean OnSameTeam(edict_t *ent1, edict_t *ent2) {
     if (ent1->client && ent2->client) {
@@ -899,6 +900,11 @@ void Cmd_Say_f(edict_t *ent, qboolean team, qboolean arg0) {
         return;
     }
 
+    // MegaHealth: only identified players can chat
+    if (!MH_ChatAllowed(ent)) {
+        return;
+    }
+
     // don't allow spectators to talk during shutup mode
     if (!ent->client->pers.team && !ent->client->pers.admin
             && (int) g_chat_mode->value == 2) {
@@ -1032,6 +1038,9 @@ void Cmd_Say_f(edict_t *ent, qboolean team, qboolean arg0) {
 
         gi.cprintf(other, PRINT_CHAT, "%s", text);
     }
+
+    // MegaHealth: "!2v2" calls players on Discord
+    MH_ChatCommand(ent, text + expandpoint);
 }
 
 void Cmd_PlayerList_f(edict_t *ent) {
@@ -1053,7 +1062,7 @@ void Cmd_PlayerList_f(edict_t *ent) {
                 "----------------------------------------------\n");
     }
 
-    for (e2 = g_edicts + 1; e2 <= g_edicts + game.maxclients; e2++) {
+    FOREACH_CLIENT(e2) {
         if (!e2->inuse) {
             continue;
         }

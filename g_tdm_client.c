@@ -19,8 +19,10 @@
  */
 
 #include "g_local.h"
+#include "g_mh.h"
 #include "g_tdm.h"
 
+// menu start positions
 const int teamJoinEntries[MAX_TEAMS] = { 9, 3, 6 };
 
 /**
@@ -45,6 +47,7 @@ void TDM_AddPlayerToMatchinfo(edict_t *ent) {
     //setup this client
     TDM_SetupTeamInfoForPlayer(ent,
             new_teamplayers + current_matchinfo.num_teamplayers);
+    new_teamplayers[current_matchinfo.num_teamplayers].started = false;
 
     //fix up pointers on existing clients and other things that reference teamplayers. NASTY!
     for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
@@ -93,12 +96,12 @@ void JoinedTeam(edict_t *ent, qboolean reconnected, qboolean notify) {
 
     ent->client->resp.ready = false;
 
-    //joining a team with no captain by default assigns.
+    // joining a team with no captain by default assigns.
     if (!teaminfo[ent->client->pers.team].captain) {
         TDM_SetCaptain(ent->client->pers.team, ent);
     }
 
-    //nasty hack for setting team names for 1v1 mode
+    // nasty hack for setting team names for 1v1 mode
     TDM_UpdateTeamNames();
 
     // if we were invited mid-game, reallocate and insert into teamplayers
@@ -139,6 +142,37 @@ void JoinedTeam(edict_t *ent, qboolean reconnected, qboolean notify) {
     if (!ent->client->pers.weaponhud) {
         TDM_UpdateHud(ent, true);
     }
+}
+
+/**
+ * Resolve a player name to a pointer to their edict_t. If there is more than 1
+ * player with the same name currently connected, returns NULL instead of just
+ * the first one found.
+ *
+ * Case insensitive
+ */
+edict_t *TDM_PlayerNameToEntity(const char *name) {
+    int count = 0;
+    edict_t *ent, *found;
+
+    FOREACH_CLIENT(ent) {
+        if (!ent->inuse) {
+            continue;
+        }
+        if (!ent->client) {
+            continue;
+        }
+        if (Q_stricmp(NAME(ent), name) == 0) {
+            count++;
+            found = ent;
+        }
+    }
+
+    if (count == 1 && found) {
+        return found;
+    }
+
+    return NULL;
 }
 
 /**
@@ -186,6 +220,11 @@ qboolean CanJoin(edict_t *ent, unsigned team) {
 
     if (ent->client->pers.mvdclient) {
         gi.cprintf(ent, PRINT_HIGH, "MVD clients cannot join a team.\n");
+        return false;
+    }
+
+    // MegaHealth: only identified players can play
+    if (!MH_TeamAllowed(ent, NULL)) {
         return false;
     }
 
@@ -252,9 +291,10 @@ void ToggleChaseCam(edict_t *ent) {
     if (ent->client->pers.team) {
         TDM_LeftTeam(ent, true);
         TDM_TeamsChanged();
-        if (tdm_match_status == MM_TIMEOUT && teaminfo[TEAM_A].players == 0
-                && teaminfo[TEAM_B].players == 0)
+        TDM_ResetTeamSkinsForSpecs(ent);
+        if (tdm_match_status == MM_TIMEOUT && teaminfo[TEAM_A].players == 0 && teaminfo[TEAM_B].players == 0) {
             TDM_ResumeGame();
+        }
         respawn(ent);
     }
     if (ent->client->chase_target) {
@@ -296,19 +336,108 @@ void TDM_ShowTeamMenu(edict_t *ent) {
     }
 }
 
+// wrong join codes per address, for the match being played
+#define JOINCODE_TRIES      3
+#define JOINCODE_ADDRS      64
+
+static struct {
+    netadr_t addr;
+    int      wrong;
+} joincode_tries[JOINCODE_ADDRS];
+static int joincode_next;
+
+void TDM_ResetJoinCodeTries(void) {
+    memset(joincode_tries, 0, sizeof(joincode_tries));
+    joincode_next = 0;
+}
+
+/**
+ * How many wrong join codes came from this player's address, NULL = none.
+ * Counted per address, reconnecting doesn't give new tries.
+ */
+static int *TDM_JoinCodeTries(edict_t *ent) {
+    int i;
+
+    for (i = 0; i < JOINCODE_ADDRS; i++) {
+        if (joincode_tries[i].wrong
+                && MH_SameAddress(&joincode_tries[i].addr, &ent->client->pers.address)) {
+            return &joincode_tries[i].wrong;
+        }
+    }
+    return NULL;
+}
+
+/**
+ * Did this player disconnect from the match, with their place still free?
+ */
+static qboolean TDM_PlaceIsFree(const teamplayer_t *t) {
+    return !t->client && t->saved_client && t->saved_entity;
+}
+
+static qboolean TDM_CanRejoin(void) {
+    return tdm_match_status >= MM_PLAYING && tdm_match_status != MM_SCOREBOARD
+            && current_matchinfo.teamplayers;
+}
+
+/**
+ * A wrong code, from an address that may not have many of them.
+ */
+static void TDM_WrongJoinCode(edict_t *ent) {
+    int i, *wrong;
+
+    // an old code in the userinfo of someone who only wants to watch
+    for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
+        if (TDM_PlaceIsFree(current_matchinfo.teamplayers + i)) {
+            break;
+        }
+    }
+    if (i == current_matchinfo.num_teamplayers) {
+        return;
+    }
+
+    wrong = TDM_JoinCodeTries(ent);
+    if (!wrong) {
+        // the oldest one makes room
+        joincode_tries[joincode_next].addr = ent->client->pers.address;
+        joincode_tries[joincode_next].wrong = 0;
+        wrong = &joincode_tries[joincode_next].wrong;
+        joincode_next = (joincode_next + 1) % JOINCODE_ADDRS;
+    }
+    if (++*wrong == JOINCODE_TRIES) {
+        gi.dprintf("%s[%s] sent %d wrong join codes, blocked for this match.\n",
+                ent->client->pers.netname, IP(&ent->client->pers.address), *wrong);
+    }
+}
+
+/**
+ * The code was right but the player has to identify first, on the website:
+ * more time for that in 1v1, where the match waits for them. Once.
+ */
+static void TDM_ExtraTimeToIdentify(teamplayer_t *t) {
+    int secs = (int)mh_rejoin_extra->value;
+
+    if (!TDM_Is1V1() || secs <= 0 || t->extra_time || tdm_match_status != MM_TIMEOUT
+            || level.tdm_timeout_caller != t || !level.timeout_end_framenum) {
+        return;
+    }
+    t->extra_time = true;
+    level.timeout_end_framenum += SECS_TO_FRAMES(secs);
+    gi.bprintf(PRINT_CHAT,
+            "%s is back and has to identify first: %s more to wait. Their opponent can type 'win' to end the match.\n",
+            t->name, TDM_SecsToString(secs));
+}
+
+static qboolean TDM_RestorePlayer(edict_t *ent, teamplayer_t *t);
+
 /**
  * Returns true if a player was set back on a team as a result of rejoining.
  */
 qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
-    int i;
     const char *code;
     teamplayer_t *t;
-    edict_t *ghost;
-    edict_t new_entity;
-    gclient_t new_client;
-    gclient_t *saved_client;
+    int *wrong;
 
-    if (tdm_match_status < MM_PLAYING || tdm_match_status == MM_SCOREBOARD) {
+    if (!TDM_CanRejoin()) {
         return false;
     }
 
@@ -321,15 +450,103 @@ qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
         value = strtoul(code, NULL, 10);
     }
 
-    //must be a disconnected client for this to work
-    t = TDM_FindTeamplayerForJoinCode(value);
-    if (!t || t->client || !t->saved_client || !t->saved_entity) {
+    wrong = TDM_JoinCodeTries(ent);
+    if (wrong && *wrong >= JOINCODE_TRIES) {
+        gi.cprintf(ent, PRINT_HIGH,
+                "Too many wrong join codes. If you were in this match, identify on MegaHealth to get back in.\n");
         return false;
     }
+
+    //must be a disconnected client for this to work
+    t = TDM_FindTeamplayerForJoinCode(value);
+    if (!t) {
+        TDM_WrongJoinCode(ent);
+        return false;
+    }
+    if (!TDM_PlaceIsFree(t)) {
+        return false;
+    }
+
+    // an identified player's place: the code alone is not enough
+    switch (MH_CheckRejoin(ent, t)) {
+    case MH_REJOIN_OK:
+        break;
+    case MH_REJOIN_IDENTIFY:
+        gi.cprintf(ent, PRINT_HIGH,
+                "Identify on MegaHealth to get back into the match, you are put back on your place then.\n");
+        TDM_ExtraTimeToIdentify(t);
+        return false;
+    default:
+        gi.cprintf(ent, PRINT_HIGH,
+                "This place in the match belongs to %s.\n", t->name);
+        return false;
+    }
+
+    return TDM_RestorePlayer(ent, t);
+}
+
+qboolean TDM_RejoinSpectator(edict_t *ent, unsigned code) {
+    teamplayer_t *t = NULL;
+    int i;
+
+    if (!TDM_CanRejoin() || ent->client->pers.team) {
+        return false;
+    }
+
+    if (code) {
+        if (!TDM_ProcessJoinCode(ent, code)) {
+            return false;
+        }
+    } else {
+        for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
+            t = current_matchinfo.teamplayers + i;
+            if (TDM_PlaceIsFree(t) && MH_OwnsPlace(ent, t)) {
+                break;
+            }
+        }
+        if (i == current_matchinfo.num_teamplayers || !TDM_RestorePlayer(ent, t)) {
+            return false;
+        }
+    }
+
+    // what PutClientInServer does for someone who rejoins while connecting
+    gi.linkentity(ent);
+    SetVWepInfo(ent);
+    if (tdm_match_status == MM_TIMEOUT && TDM_Is1V1() && !level.match_resume_framenum
+            && teaminfo[TEAM_A].players == 1 && teaminfo[TEAM_B].players == 1) {
+        TDM_ResumeGame();
+    }
+    return true;
+}
+
+void TDM_RejoinIdentified(edict_t *ent) {
+    TDM_RejoinSpectator(ent, 0);
+}
+
+/**
+ * Put a player on the place someone left by disconnecting. Whether they may
+ * was checked already.
+ */
+static qboolean TDM_RestorePlayer(edict_t *ent, teamplayer_t *t) {
+    int i;
+    edict_t *ghost;
+    edict_t new_entity;
+    gclient_t new_client;
+    gclient_t *saved_client;
+    char name[sizeof(t->name)];
 
     // Don't allow bypassing of max players setting.
     if (teaminfo[t->team].players >= current_matchinfo.max_players_per_team) {
         return false;
+    }
+
+    // their own name, not "name[FAKE]" as others saw it
+    Q_strncpy(name, t->saved_client->pers.mh_wanted_name[0]
+            ? t->saved_client->pers.mh_wanted_name : t->name, sizeof(name) - 1);
+    MH_Rejoined(ent, t);
+    if (ent->client->pers.mh_status == MH_VERIFIED) {
+        // may be their other nick now
+        Q_strncpy(name, ent->client->pers.netname, sizeof(name) - 1);
     }
 
     // Could be using a joincode while chasing, need to fix it here before we
@@ -338,15 +555,18 @@ qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
         DisableChaseCam(ent);
     }
 
+    // before they spawn: someone standing there is telefragged, which counts
+    ent->client->resp.teamplayerinfo = t;
+    ent->client->resp.score = t->saved_client->resp.score;
+
     gi.unlinkentity(ent);
     ent->client->pers.team = t->team;
     JoinedTeam(ent, true, true);
 
-    //we only preserve the whole client state in 1v1 mode, in TDM we simply respawn the player
+    // we only preserve the whole client state in 1v1 mode, in TDM we simply respawn the player
     if (TDM_Is1V1()) {
-        //remove ghost model
-        for (ghost = g_edicts + game.maxclients + 1;
-                ghost < g_edicts + globals.num_edicts; ghost++) {
+        // remove ghost model
+        FOREACH_NONPLAYER_ENTITY(ghost) {
             if (!ghost->inuse) {
                 continue;
             }
@@ -371,11 +591,15 @@ qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
         *ent->client = *t->saved_client;
 
         //restore stuff that shouldn't be overwritten
+        ent->client->resp.teamplayerinfo = t;
         ent->inuse = true;
         ent->s.number = new_entity.s.number;
+        // may be another slot than before
+        ent->client->clientNum = ent - g_edicts - 1;
         ent->client->resp.vote = VOTE_HOLD;
         VectorCopy(new_client.resp.cmd_angles, ent->client->resp.cmd_angles);
         strcpy(ent->client->pers.userinfo, new_client.pers.userinfo);
+        MH_KeepConnection(ent, &new_client);
 
         ent->linkcount = new_entity.linkcount;
         ent->area = new_entity.area;
@@ -392,11 +616,9 @@ qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
                     ent->client->v_angle[i] - ent->client->resp.cmd_angles[i]);
         }
     } else {
-        ent->client->resp.score = t->saved_client->resp.score;
         ent->client->resp.enterframe = t->saved_client->resp.enterframe;
         ent->client->resp.ready = t->saved_client->resp.ready;
         ent->client->pers.joinstate = t->saved_client->pers.joinstate;
-        ent->client->pers.admin = t->saved_client->pers.admin;
     }
 
     gi.TagFree(t->saved_entity);
@@ -404,12 +626,18 @@ qboolean TDM_ProcessJoinCode(edict_t *ent, unsigned value) {
     t->saved_entity = NULL;
     t->saved_client = NULL;
 
-    // restore player's name
-    G_StuffCmd(ent, "set name \"%s\"\n", t->name);
-
-    // restore teamplayer links
-    ent->client->resp.teamplayerinfo = t;
     t->client = ent;
+
+    // restore player's name. Set it here too: a change that comes from the
+    // player is refused during the match
+    G_StuffCmd(ent, "set name \"%s\"\n", name);
+    if (strcmp(Info_ValueForKey(ent->client->pers.userinfo, "name"), name)) {
+        Info_SetValueForKey(ent->client->pers.userinfo, "name", name);
+        G_SetNetname(ent, name);
+        MH_NameChanged(ent, name);
+    } else if (ent->client->pers.mh_status == MH_VERIFIED) {
+        G_SetNetname(ent, name);
+    }
 
     // no linkentity, we are called as part of PutClientInServer, linking here
     // would telefrag ourselves!
@@ -445,6 +673,8 @@ void TDM_Disconnected(edict_t *ent) {
             ent->client->resp.teamplayerinfo->saved_entity = gi.TagMalloc(
                     sizeof(edict_t), TAG_GAME);
             *ent->client->resp.teamplayerinfo->saved_entity = *ent;
+            ent->client->resp.teamplayerinfo->dropped_at = (unsigned)time(NULL);
+            ent->client->resp.teamplayerinfo->extra_time = false;
 
             if (TDM_Is1V1() && g_1v1_timeout->value > 0) {
                 edict_t *ghost;
@@ -1158,7 +1388,7 @@ qboolean TDM_SetupClient(edict_t *ent) {
 edict_t* TDM_FindPlayerForTeam(unsigned team) {
     edict_t *ent;
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -1337,7 +1567,7 @@ int TDM_GetPlayerIdView(edict_t *ent) {
             AngleVectors(ent->client->v_angle, forward, NULL, NULL);
             best = NULL;
 
-            for (who = g_edicts + 1; who <= g_edicts + game.maxclients; who++) {
+            FOREACH_CLIENT(who) {
                 if (!who->inuse) {
                     continue;
                 }

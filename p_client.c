@@ -18,6 +18,7 @@
 
  */
 #include "g_local.h"
+#include "g_mh.h"
 #include "m_player.h"
 #include "g_tdm.h"
 
@@ -97,9 +98,10 @@ qboolean IsNeutral(edict_t *ent) {
 }
 
 /**
- *
+ * Print the death and update the scores. Returns who it counts for, NULL when
+ * it counts as a suicide (also in a trap that somebody else set off).
  */
-void ClientObituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
+static edict_t *TDM_Obituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
     int mod;
     char *message;
     char *message2;
@@ -204,7 +206,7 @@ void ClientObituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
             self->client->resp.teamplayerinfo->suicides++;
         }
         self->enemy = NULL;
-        return;
+        return NULL;
     }
 
     self->enemy = attacker;
@@ -314,7 +316,7 @@ void ClientObituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
                 }
             }
         }
-        return;
+        return attacker;
     }
 
     gi.bprintf(PRINT_MEDIUM, "%s died.\n", self->client->pers.netname);
@@ -325,6 +327,16 @@ void ClientObituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
         teaminfo[self->client->pers.team].score--;
         self->client->resp.teamplayerinfo->deaths++;
     }
+    return NULL;
+}
+
+/**
+ * A player died: print it, update the scores, then tell the MegaHealth site.
+ */
+void ClientObituary(edict_t *self, edict_t *inflictor, edict_t *attacker) {
+    int mod = meansOfDeath;
+
+    MH_Frag(self, TDM_Obituary(self, inflictor, attacker), mod);
 }
 
 void Touch_Item(edict_t *ent, edict_t *other, cplane_t *plane, csurface_t *surf);
@@ -1279,6 +1291,17 @@ void ClientBeginDeathmatch(edict_t *ent) {
             gi.bprintf(PRINT_HIGH, "%s entered the game\n",
                     ent->client->pers.netname);
         }
+    } else {
+        char name[sizeof(client->pers.mh_wanted_name)];
+
+        // changed while the map was loading: ClientUserinfoChanged only saved it
+        Q_strncpy(name, Info_ValueForKey(client->pers.userinfo, "name"), sizeof(name) - 1);
+        if (strcmp(name, client->pers.mh_wanted_name)) {
+            G_SetNetname(ent, name);
+            MH_NameChanged(ent, name);
+        } else {
+            MH_NextLevel(ent);
+        }
     }
 
     if (g_weapon_hud->value >= HUD_DEFAULT) {
@@ -1312,6 +1335,7 @@ void ClientBeginDeathmatch(edict_t *ent) {
             && g_auto_rejoin_map->value) {
         //rejoin a team if we were on one last map (not in the middle of a game though!)
         JoinedTeam(ent, false, false);
+        MH_CheckTeam(ent);
     } else {
         ent->client->pers.team = TEAM_SPEC;
 
@@ -1343,6 +1367,47 @@ void ClientBegin(edict_t *ent) {
 }
 
 /**
+ * Set the name shown for a player everywhere (scoreboard, configstrings,
+ * match roster). Used for userinfo name changes and MegaHealth masking.
+ */
+void G_SetNetname(edict_t *ent, const char *name) {
+    int playernum = ent - g_edicts - 1;
+    edict_t *e;
+
+    Q_strncpy(ent->client->pers.netname, name,
+            sizeof(ent->client->pers.netname) - 1);
+
+    // wision: update current_matchinfo structure during the match, so the scoreboard is correct
+    if (current_matchinfo.teamplayers) {
+        int i;
+        teamplayer_t *tmpl;
+
+        for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
+            tmpl = &current_matchinfo.teamplayers[i];
+
+            // who left the team may take any name, it isn't the one they played with
+            if (tmpl->client == ent && ent->client->pers.team == tmpl->team) {
+                Q_strncpy(tmpl->name, name, sizeof(tmpl->name) - 1);
+            }
+        }
+    }
+
+    //reset any id cache information for this player so their name updates
+    for (e = g_edicts + 1; e <= g_edicts + game.maxclients; e++) {
+        if (e->client->resp.last_id_client == ent) {
+            e->client->resp.last_id_client = NULL;
+        }
+    }
+
+    gi.configstring(CS_PLAYERSKINS + playernum,
+            va("%s\\%s", ent->client->pers.netname,
+                    teaminfo[ent->client->pers.team].skin));
+
+    //this handles updating team names and configstrings
+    TDM_PlayerNameChanged(ent);
+}
+
+/**
  * Called whenever the player updates a userinfo variable.
  *
  * The game can override any of the settings in place (forcing skins or names,
@@ -1353,16 +1418,24 @@ void ClientUserinfoChanged(edict_t *ent, char *userinfo) {
     const char *s;
     const char *old_name;
     const char *old_stats_id;
-    int playernum;
     qboolean name_changed;
     qboolean do_config_download;
 
     //new connection, server is calling us. just save userinfo for later.
     if (!ent->inuse) {
-        ent->client->pers.address = net_parseIP(
-                Info_ValueForKey(userinfo, "ip"));
         Q_strncpy(ent->client->pers.userinfo, userinfo,
                 sizeof(ent->client->pers.userinfo) - 1);
+
+        // with GMF_EXTRA_USERINFO an "ip" or "mvdspec" in here was made up by
+        // the player, ClientConnect stored the real ones already
+        if (game.server_features & GMF_EXTRA_USERINFO) {
+            return;
+        }
+
+        s = Info_ValueForKey(userinfo, "ip");
+        if (s[0]) {
+            ent->client->pers.address = net_parseIP(s);
+        }
 
         if (game.server_features & GMF_MVDSPEC) {
             s = Info_ValueForKey(userinfo, "mvdspec");
@@ -1382,8 +1455,6 @@ void ClientUserinfoChanged(edict_t *ent, char *userinfo) {
         strcpy(userinfo, "\\name\\badinfo\\skin\\male/grunt");
     }
 
-    playernum = ent - g_edicts - 1;
-
     old_stats_id = Info_ValueForKey(ent->client->pers.userinfo, "stats_id");
     s = Info_ValueForKey(userinfo, "stats_id");
     if (strcmp(old_stats_id, s)) {
@@ -1400,45 +1471,16 @@ void ClientUserinfoChanged(edict_t *ent, char *userinfo) {
     s = Info_ValueForKey(userinfo, "name");
 
     if (strcmp(old_name, s)) {
-        if (old_name[0] && tdm_match_status > MM_COUNTDOWN
-                && !g_allow_name_change_during_match->value) {
+        if (old_name[0] && (MH_NameLocked(ent)
+                || (tdm_match_status > MM_COUNTDOWN
+                        && !g_allow_name_change_during_match->value))) {
             gi.cprintf(ent, PRINT_HIGH,
                     "You cannot change your name in the middle of the match!\n");
             Info_SetValueForKey(userinfo, "name", old_name);
             G_StuffCmd(ent, "set name \"%s\"\n", old_name);
         } else {
-            edict_t *e;
-
-            Q_strncpy(ent->client->pers.netname, s,
-                    sizeof(ent->client->pers.netname) - 1);
-
-            // wision: update current_matchinfo structure during the match, so the scoreboard is correct
-            if (current_matchinfo.teamplayers) {
-                int i;
-                teamplayer_t *tmpl;
-
-                for (i = 0; i < current_matchinfo.num_teamplayers; i++) {
-                    tmpl = &current_matchinfo.teamplayers[i];
-
-                    if (tmpl->client == ent) {
-                        Q_strncpy(tmpl->name, s, sizeof(tmpl->name) - 1);
-                    }
-                }
-            }
-
-            //reset any id cache information for this player so their name updates
-            for (e = g_edicts + 1; e <= g_edicts + game.maxclients; e++) {
-                if (e->client->resp.last_id_client == ent) {
-                    e->client->resp.last_id_client = NULL;
-                }
-            }
-
-            gi.configstring(CS_PLAYERSKINS + playernum,
-                    va("%s\\%s", ent->client->pers.netname,
-                            teaminfo[ent->client->pers.team].skin));
-
-            //this handles updating team names and configstrings
-            TDM_PlayerNameChanged(ent);
+            G_SetNetname(ent, s);
+            MH_NameChanged(ent, s);
         }
     }
 
@@ -1529,16 +1571,29 @@ void ClientUserinfoChanged(edict_t *ent, char *userinfo) {
  *
  * Changing levels will NOT cause this to be called again, but loadgames will.
  */
-qboolean ClientConnect(edict_t *ent, char *userinfo) {
+qboolean ClientConnect(edict_t *ent, char *ui) {
     const char *value;
-    char *tempip;
+    char *tempip, *userinfo, *extra, *trusted;
     netadr_t ip;
 
+    if (game.server_features & GMF_EXTRA_USERINFO) {
+        extra = ui + strlen(ui) + 1;
+        if (strlen(extra) == 0) {
+            Info_SetValueForKey(ui, "rejmsg", "invalid userinfo.");
+            return false;
+        }
+        userinfo = va("%s%s", ui, extra);
+        trusted = extra;    // from the server, the player can't set these
+    } else {
+        userinfo = ui;
+        trusted = ui;       // the server replaced "ip" and removed "mvdspec"
+    }
+
     // find \ip variable
-    tempip = Info_ValueForKey(userinfo, "ip");
-    if (!tempip) {
+    tempip = Info_ValueForKey(trusted, "ip");
+    if (!tempip[0]) {
         userinfo[0] = '\0';
-        Info_SetValueForKey(userinfo, "rejmsg",
+        Info_SetValueForKey(ui, "rejmsg",
                 "Your userinfo string is malformed, please restart Quake 2.");
         return false;
     }
@@ -1548,7 +1603,7 @@ qboolean ClientConnect(edict_t *ent, char *userinfo) {
     // check to see if they are on the banned IP list
     if (SV_FilterPacket(&ip)) {
         userinfo[0] = '\0';
-        Info_SetValueForKey(userinfo, "rejmsg",
+        Info_SetValueForKey(ui, "rejmsg",
                 "You are banned from this server.");
         return false;
     }
@@ -1558,7 +1613,7 @@ qboolean ClientConnect(edict_t *ent, char *userinfo) {
     if (*password->string && strcmp(password->string, "none")
             && strcmp(password->string, value)) {
         userinfo[0] = '\0';
-        Info_SetValueForKey(userinfo, "rejmsg",
+        Info_SetValueForKey(ui, "rejmsg",
                 "Password required or incorrect.");
         return false;
     }
@@ -1578,6 +1633,11 @@ qboolean ClientConnect(edict_t *ent, char *userinfo) {
         //zero pers in preparation for new client
         memset(&ent->client->pers, 0, sizeof(ent->client->pers));
     }
+
+    // remember the address, later userinfo updates may not carry it
+    ent->client->pers.address = ip;
+    ent->client->pers.mvdclient = (game.server_features & GMF_MVDSPEC)
+            && Info_ValueForKey(trusted, "mvdspec")[0];
 
     value = Info_ValueForKey(userinfo, "name");
 

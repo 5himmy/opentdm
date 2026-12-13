@@ -22,6 +22,8 @@
 //website, used for downloading configs and uploading stats (todo).
 #include "g_local.h"
 #include "g_tdm.h"
+#include "g_mh.h"
+#include "g_mh_json.h"
 
 #ifdef HAVE_CURL
 
@@ -61,17 +63,59 @@ typedef struct dlhandle_s {
 
 dlhandle_t downloads[MAX_DOWNLOADS];
 
-// POST request handle for async API calls
-typedef struct posthandle_s {
+// largest end of match stats JSON
+#define MH_STATS_MAX        65536
+
+// Request/response JSON API calls (MegaHealth network): the response body is
+// kept and handed to a callback.
+#define MAX_API_REQUESTS    16
+// match event batches can hold the full stats
+#define MAX_API_PAYLOAD     (1024 * 1024)
+#define MAX_API_RESPONSE    8192
+
+typedef struct apirequest_s {
     CURL *curl;
     struct curl_slist *headers;
-    char payload[32768];    // 32KB for full match stats
+    char *payload;      // malloc'd, freed when the request is done
     char url[512];
+    char response[MAX_API_RESPONSE];
+    size_t response_len;
+    qboolean overflow;
+    edict_t *initiator;
+    unsigned uniqueid;
+    int ctx;
+    http_api_cb_t callback;
     qboolean inuse;
-} posthandle_t;
+} apirequest_t;
 
-#define MAX_POST_HANDLES 4
-static posthandle_t post_handles[MAX_POST_HANDLES];
+static apirequest_t api_requests[MAX_API_REQUESTS];
+
+// one file upload at a time (match demos)
+typedef struct uploadhandle_s {
+    CURL *curl;
+    struct curl_slist *headers;
+    FILE *fp;
+    char url[512];
+    http_upload_cb_t done;
+    qboolean inuse;
+} uploadhandle_t;
+
+static uploadhandle_t file_upload;
+
+// pre-resolved DNS for the MegaHealth API (mh_api_url)
+static struct curl_slist *mh_resolve_list = NULL;
+static struct curl_slist *mh_resolve_old = NULL;    // requests may still use it
+static char mh_resolved_url[512];
+static time_t mh_resolved_at;       // last try
+static qboolean mh_unreachable;     // a request failed since then
+
+// the site may move to another address: look again after a day, or after this
+// many seconds if it can't be reached
+#define MH_RESOLVE_EVERY    86400
+#define MH_RESOLVE_RETRY    300
+
+// the same for the OpenTDM web API (g_http_domain)
+#define OTDM_RESOLVE_RETRY  3600
 
 static CURLM *multi = NULL;
 static unsigned handleCount = 0;
@@ -81,11 +125,6 @@ static char hostHeader[64];
 static struct curl_slist *http_header_slist;
 
 static time_t last_dns_lookup;
-
-// Pre-resolved API URL for async POST (avoids DNS blocking during match)
-static char api_resolved_host[256];      // e.g., "example.com:443:1.2.3.4"
-static struct curl_slist *api_resolve_list = NULL;
-static time_t api_last_resolve;
 
 /**
  * Properly escapes a path with HTTP %encoding. libcurl's function
@@ -211,8 +250,10 @@ void HTTP_ResolveOTDMServer(void) {
         return;
     }
 
-    //re-resolve if its been more than one day since we last did it
-    if (time(NULL) - last_dns_lookup > 86400) {
+    //re-resolve if its been more than one day since we last did it, or a while
+    //since it failed: the lookup blocks the game
+    if (time(NULL) - last_dns_lookup > (otdm_api_ip[0] ? 86400 : OTDM_RESOLVE_RETRY)) {
+        time(&last_dns_lookup);
         gi.cprintf(NULL, PRINT_HIGH, "Resolving API server %s -> ",
                 g_http_domain->string);
         struct hostent *h;
@@ -226,8 +267,6 @@ void HTTP_ResolveOTDMServer(void) {
             return;
         }
 
-        time(&last_dns_lookup);
-
         Q_strncpy(otdm_api_ip, inet_ntoa(*(struct in_addr* )h->h_addr_list[0]),
                 sizeof(otdm_api_ip) - 1);
         gi.cprintf(NULL, PRINT_HIGH, "%s\n", otdm_api_ip);
@@ -235,41 +274,31 @@ void HTTP_ResolveOTDMServer(void) {
 }
 
 /**
- * Pre-resolve the g_api_url hostname so we don't block during matches.
- * Call this on server startup and periodically.
+ * Resolve the hostname of an http(s) URL once and build a CURLOPT_RESOLVE
+ * list for it, so later requests never block the game on DNS.
+ * Returns the new list (or NULL on failure). Uses blocking DNS, so only
+ * call it at init / level load time.
  */
-void HTTP_ResolveAPIServer(void) {
+static struct curl_slist *HTTP_PreResolveURL(const char *url, const char *what) {
     char url_copy[512];
-    char *host_start, *host_end;
+    char entry[300];
+    char *host_start, *host_end, *port_str;
     char hostname[256];
+    char resolved_ip[16];
     int port = 443;  // default HTTPS
     struct hostent *h;
-    char resolved_ip[16];
 
-    if (!g_http_enabled->value) {
-        return;
-    }
-
-    if (!g_api_url || !g_api_url->string[0]) {
-        return;
-    }
-
-    // Only resolve once (at startup) - never during gameplay
-    if (api_resolve_list) {
-        return;
-    }
-
-    Q_strncpy(url_copy, g_api_url->string, sizeof(url_copy) - 1);
+    Q_strncpy(url_copy, url, sizeof(url_copy) - 1);
 
     // Parse hostname from URL (http://host:port/path or https://host/path)
     host_start = strstr(url_copy, "://");
     if (!host_start) {
-        return;
+        gi.dprintf("WARNING: %s URL '%s' is missing a scheme.\n", what, url);
+        return NULL;
     }
     host_start += 3;
 
-    // Check for port
-    if (strncmp(g_api_url->string, "http://", 7) == 0) {
+    if (strncmp(url, "http://", 7) == 0) {
         port = 80;
     }
 
@@ -278,8 +307,7 @@ void HTTP_ResolveAPIServer(void) {
         *host_end = '\0';
     }
 
-    // Check for explicit port
-    char *port_str = strchr(host_start, ':');
+    port_str = strchr(host_start, ':');
     if (port_str) {
         *port_str = '\0';
         port = atoi(port_str + 1);
@@ -287,32 +315,31 @@ void HTTP_ResolveAPIServer(void) {
 
     Q_strncpy(hostname, host_start, sizeof(hostname) - 1);
 
-    gi.cprintf(NULL, PRINT_HIGH, "Resolving API server %s -> ", hostname);
+    // literal IPv4 address, nothing to resolve
+    if (inet_addr(hostname) != INADDR_NONE) {
+        return NULL;
+    }
+
+    gi.cprintf(NULL, PRINT_HIGH, "Resolving %s server %s -> ", what, hostname);
 
     h = gethostbyname(hostname);
     if (!h) {
         gi.dprintf("FAILED\n");
-        gi.dprintf("WARNING: Could not resolve API server '%s'. Match stats will not be sent.\n", hostname);
-        return;
+        gi.dprintf("WARNING: Could not resolve %s server '%s'.\n", what, hostname);
+        return NULL;
     }
 
     Q_strncpy(resolved_ip, inet_ntoa(*(struct in_addr*)h->h_addr_list[0]), sizeof(resolved_ip) - 1);
     gi.cprintf(NULL, PRINT_HIGH, "%s\n", resolved_ip);
 
-    // Build CURLOPT_RESOLVE format: "hostname:port:ip"
-    Com_sprintf(api_resolved_host, sizeof(api_resolved_host), "%s:%d:%s", hostname, port, resolved_ip);
-
-    // Free old list and create new one
-    if (api_resolve_list) {
-        curl_slist_free_all(api_resolve_list);
-    }
-    api_resolve_list = curl_slist_append(NULL, api_resolved_host);
-
-    time(&api_last_resolve);
+    // CURLOPT_RESOLVE format: "hostname:port:ip"
+    Com_sprintf(entry, sizeof(entry), "%s:%d:%s", hostname, port, resolved_ip);
 
     if (g_http_debug->value) {
-        gi.dprintf("API DNS pre-resolved: %s\n", api_resolved_host);
+        gi.dprintf("%s DNS pre-resolved: %s\n", what, entry);
     }
+
+    return curl_slist_append(NULL, entry);
 }
 
 /**
@@ -393,53 +420,160 @@ void HTTP_Init(void) {
             g_http_domain->string);
     http_header_slist = curl_slist_append(http_header_slist, hostHeader);
 
-    // Pre-resolve API server to avoid DNS blocking during matches
-    HTTP_ResolveAPIServer();
 
     gi.dprintf("%s initialized.\n", curl_version());
 }
 
 /**
- *
+ * The game is shutting down: drop what is still in flight and close the
+ * connections, the server may load the game again (killserver, map).
  */
 void HTTP_Shutdown(void) {
+    int i;
+
+    for (i = 0; i < MAX_DOWNLOADS; i++) {
+        if (downloads[i].curl) {
+            curl_multi_remove_handle(multi, downloads[i].curl);
+            curl_easy_cleanup(downloads[i].curl);
+        }
+    }
+    memset(downloads, 0, sizeof(downloads));
+
+    for (i = 0; i < MAX_API_REQUESTS; i++) {
+        if (api_requests[i].inuse) {
+            curl_multi_remove_handle(multi, api_requests[i].curl);
+            curl_easy_cleanup(api_requests[i].curl);
+            curl_slist_free_all(api_requests[i].headers);
+            free(api_requests[i].payload);
+        }
+    }
+    memset(api_requests, 0, sizeof(api_requests));
+
+    if (file_upload.inuse) {
+        curl_multi_remove_handle(multi, file_upload.curl);
+        curl_easy_cleanup(file_upload.curl);
+        curl_slist_free_all(file_upload.headers);
+        fclose(file_upload.fp);
+    }
+    memset(&file_upload, 0, sizeof(file_upload));
+    handleCount = 0;
+
     if (multi) {
         curl_multi_cleanup(multi);
         multi = NULL;
     }
     curl_slist_free_all(http_header_slist);
-    if (api_resolve_list) {
-        curl_slist_free_all(api_resolve_list);
-        api_resolve_list = NULL;
+    http_header_slist = NULL;
+    if (mh_resolve_list) {
+        curl_slist_free_all(mh_resolve_list);
+        mh_resolve_list = NULL;
     }
+    curl_slist_free_all(mh_resolve_old);
+    mh_resolve_old = NULL;
+    mh_resolved_url[0] = '\0';
     curl_global_cleanup();
 }
 
-/**
- * Handle completion of a POST request
- */
-static void HTTP_FinishPost(posthandle_t *ph, CURLcode result) {
-    long responseCode = 0;
+/** remember whether the MegaHealth API could be reached */
+static void HTTP_NoteMHResult(const char *url, CURLcode result) {
+    if (mh_resolved_url[0] && !strncmp(url, mh_resolved_url, strlen(mh_resolved_url))) {
+        mh_unreachable = result != CURLE_OK;
+    }
+}
 
+/**
+ * Handle completion of an API request: hand the response to the callback.
+ * The initiator is passed as NULL if the player left (or someone else took
+ * the slot) while the request was in flight.
+ */
+static void HTTP_FinishApiRequest(apirequest_t *req, CURLcode result) {
+    long responseCode = 0;
+    edict_t *ent;
+
+    HTTP_NoteMHResult(req->url, result);
     if (result == CURLE_OK) {
-        curl_easy_getinfo(ph->curl, CURLINFO_RESPONSE_CODE, &responseCode);
+        curl_easy_getinfo(req->curl, CURLINFO_RESPONSE_CODE, &responseCode);
         if (g_http_debug->value) {
-            gi.dprintf("HTTP POST: %s - Response: %ld\n", ph->url, responseCode);
+            gi.dprintf("HTTP API: %s - Response: %ld (%u bytes)\n", req->url,
+                    responseCode, (unsigned)req->response_len);
         }
     } else {
-        gi.dprintf("HTTP POST Error: %s - %s\n", ph->url, curl_easy_strerror(result));
+        gi.dprintf("HTTP API Error: %s - %s\n", req->url,
+                curl_easy_strerror(result));
+        responseCode = 0;
     }
 
-    curl_multi_remove_handle(multi, ph->curl);
-    curl_easy_cleanup(ph->curl);
-    ph->curl = NULL;
-
-    if (ph->headers) {
-        curl_slist_free_all(ph->headers);
-        ph->headers = NULL;
+    if (req->overflow) {
+        gi.dprintf("HTTP API: response from %s too large, discarded.\n",
+                req->url);
+        responseCode = 0;
     }
 
-    ph->inuse = false;
+    curl_multi_remove_handle(multi, req->curl);
+    curl_easy_cleanup(req->curl);
+    req->curl = NULL;
+
+    if (req->headers) {
+        curl_slist_free_all(req->headers);
+        req->headers = NULL;
+    }
+
+    ent = req->initiator;
+    if (ent) {
+        if (!ent->inuse || !ent->client
+                || ent->client->pers.uniqueid != req->uniqueid) {
+            ent = NULL;
+        }
+    }
+
+    req->response[req->response_len] = '\0';
+    free(req->payload);
+    req->payload = NULL;
+
+    // the slot stays reserved during the callback so the response buffer
+    // can't be reused by a follow-up request queued from inside it
+    if (req->callback) {
+        req->callback(ent, (int)responseCode,
+                responseCode ? req->response : NULL,
+                responseCode ? req->response_len : 0, req->ctx);
+    }
+
+    req->inuse = false;
+}
+
+/**
+ * A file upload finished: close the file and report the status.
+ */
+static void HTTP_FinishUpload(uploadhandle_t *up, CURLcode result) {
+    long responseCode = 0;
+    http_upload_cb_t done = up->done;
+
+    HTTP_NoteMHResult(up->url, result);
+    if (result == CURLE_OK) {
+        curl_easy_getinfo(up->curl, CURLINFO_RESPONSE_CODE, &responseCode);
+        if (g_http_debug->value) {
+            gi.dprintf("HTTP upload: %s - Response: %ld\n", up->url, responseCode);
+        }
+    } else {
+        gi.dprintf("HTTP upload error: %s - %s\n", up->url, curl_easy_strerror(result));
+    }
+
+    curl_multi_remove_handle(multi, up->curl);
+    curl_easy_cleanup(up->curl);
+    up->curl = NULL;
+    if (up->headers) {
+        curl_slist_free_all(up->headers);
+        up->headers = NULL;
+    }
+    if (up->fp) {
+        fclose(up->fp);
+        up->fp = NULL;
+    }
+    up->inuse = false;
+
+    if (done) {
+        done((int)responseCode);
+    }
 }
 
 /**
@@ -473,16 +607,21 @@ static void HTTP_FinishDownload(void) {
 
         curl = msg->easy_handle;
 
-        // Check if this is a POST request
+        // an API request?
         found_post = false;
-        for (i = 0; i < MAX_POST_HANDLES; i++) {
-            if (post_handles[i].inuse && post_handles[i].curl == curl) {
-                HTTP_FinishPost(&post_handles[i], msg->data.result);
+        for (i = 0; i < MAX_API_REQUESTS; i++) {
+            if (api_requests[i].inuse && api_requests[i].curl == curl) {
+                HTTP_FinishApiRequest(&api_requests[i], msg->data.result);
                 found_post = true;
                 break;
             }
         }
         if (found_post) {
+            continue;
+        }
+
+        if (file_upload.inuse && file_upload.curl == curl) {
+            HTTP_FinishUpload(&file_upload, msg->data.result);
             continue;
         }
 
@@ -560,13 +699,8 @@ static void HTTP_FinishDownload(void) {
 qboolean HTTP_QueueDownload(tdm_download_t *d) {
     unsigned i;
 
-    if (handleCount == MAX_DOWNLOADS) {
-        if (d->type == DL_CONFIG) {
-            gi.cprintf(d->initiator, PRINT_HIGH,
-                    "Another download is already pending, please try again later.\n");
-        }
-        return false;
-    }
+    // note: handleCount also includes POST/API requests, so the free slot
+    // check below is what limits concurrent downloads.
 
     if (!g_http_enabled->value) {
         if (d->type == DL_CONFIG) {
@@ -623,9 +757,13 @@ void HTTP_RunDownloads(void) {
 
     do {
         ret = curl_multi_perform(multi, &newHandleCount);
-        if (newHandleCount < handleCount) {
+        if (newHandleCount < (int)handleCount) {
+            unsigned before = handleCount;
+
             HTTP_FinishDownload();
-            handleCount = newHandleCount;
+            // completion callbacks may start new requests (e.g. a name check
+            // answer starting an identify link): keep those in the count
+            handleCount = newHandleCount + (handleCount - before);
         }
     } while (ret == CURLM_CALL_MULTI_PERFORM);
 
@@ -644,161 +782,294 @@ static size_t HTTP_DiscardResponse(void *ptr, size_t size, size_t nmemb, void *d
 }
 
 /**
- * Send match event to web API (non-blocking, async)
- * Uses curl_multi for async operation - won't freeze the game server
+ * Collect an API response body into the request's fixed buffer.
  */
-void HTTP_PostMatchEvent(const char *event_type, const char *match_id,
-                         const char *team_a, const char *team_b,
-                         int score_a, int score_b, qboolean forfeit)
-{
-    posthandle_t *ph = NULL;
-    unsigned i;
-    cvar_t *hostname;
-    char *map_name;
+static size_t HTTP_ApiRecv(void *ptr, size_t size, size_t nmemb, void *data) {
+    apirequest_t *req = (apirequest_t *)data;
+    size_t bytes = size * nmemb;
 
-    // Check if API URL is configured
-    if (!g_api_url->string[0]) {
-        if (g_http_debug->value) {
-            gi.dprintf("HTTP_PostMatchEvent: g_api_url not set, skipping.\n");
+    if (req->response_len + bytes >= sizeof(req->response)) {
+        req->overflow = true;
+        return bytes;   // keep reading, but drop it
+    }
+
+    memcpy(req->response + req->response_len, ptr, bytes);
+    req->response_len += bytes;
+    return bytes;
+}
+
+/**
+ * Pre-resolve the MegaHealth API host. Safe to call often: it only does
+ * (blocking) DNS when the URL changed, once a day, and every few minutes while
+ * the site can't be reached.
+ */
+void HTTP_ResolveMHServer(const char *url) {
+    struct curl_slist *list;
+    qboolean same;
+
+    if (!g_http_enabled->value || !url || !url[0]) {
+        return;
+    }
+
+    same = !strcmp(url, mh_resolved_url);
+    if (same && time(NULL) - mh_resolved_at
+            < (mh_unreachable ? MH_RESOLVE_RETRY : MH_RESOLVE_EVERY)) {
+        return;
+    }
+
+    list = HTTP_PreResolveURL(url, "MegaHealth API");
+    time(&mh_resolved_at);
+    mh_unreachable = !list;
+    if (same && !list) {
+        return;     // the old address is better than none
+    }
+    curl_slist_free_all(mh_resolve_old);
+    mh_resolve_old = mh_resolve_list;
+    mh_resolve_list = list;
+    Q_strncpy(mh_resolved_url, url, sizeof(mh_resolved_url) - 1);
+}
+
+static size_t HTTP_ReadUpload(char *buf, size_t size, size_t nmemb, void *data) {
+    return fread(buf, size, nmemb, (FILE *)data);
+}
+
+/**
+ * Tell libcurl where this system keeps its CA certificates (Debian, Fedora,
+ * openSUSE): the built in path isn't right everywhere.
+ */
+static void HTTP_SetCA(CURL *curl) {
+#ifndef _WIN32
+    static const char *const files[] = {
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem"
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        if (access(files[i], R_OK) == 0) {
+            curl_easy_setopt(curl, CURLOPT_CAINFO, files[i]);
+            return;
         }
-        return;
+    }
+#else
+    (void)curl;
+#endif
+}
+
+/**
+ * Upload a file as the raw body of a POST (see g_tdm_curl.h).
+ */
+qboolean HTTP_UploadFile(const char *url, const char *bearer, const char *path,
+        long max_kbps, http_upload_cb_t done) {
+    uploadhandle_t *up = &file_upload;
+    char auth[300];
+    long size;
+
+    if (!g_http_enabled->value || up->inuse || !multi) {
+        return false;
     }
 
-    if (!g_http_enabled->value) {
-        return;
+    up->fp = fopen(path, "rb");
+    if (!up->fp) {
+        return false;
+    }
+    fseek(up->fp, 0, SEEK_END);
+    size = ftell(up->fp);
+    fseek(up->fp, 0, SEEK_SET);
+
+    up->curl = curl_easy_init();
+    if (!up->curl) {
+        fclose(up->fp);
+        up->fp = NULL;
+        return false;
     }
 
-    // Find a free POST handle
-    for (i = 0; i < MAX_POST_HANDLES; i++) {
-        if (!post_handles[i].inuse) {
-            ph = &post_handles[i];
+    Q_strncpy(up->url, url, sizeof(up->url) - 1);
+    up->done = done;
+    up->headers = curl_slist_append(NULL, "Content-Type: application/octet-stream");
+    // no "100-continue" round trip before the body
+    up->headers = curl_slist_append(up->headers, "Expect:");
+    if (bearer && bearer[0]) {
+        Com_sprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+        up->headers = curl_slist_append(up->headers, auth);
+    }
+
+    curl_easy_setopt(up->curl, CURLOPT_URL, up->url);
+    curl_easy_setopt(up->curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(up->curl, CURLOPT_READFUNCTION, HTTP_ReadUpload);
+    curl_easy_setopt(up->curl, CURLOPT_READDATA, up->fp);
+    curl_easy_setopt(up->curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)size);
+    curl_easy_setopt(up->curl, CURLOPT_HTTPHEADER, up->headers);
+    curl_easy_setopt(up->curl, CURLOPT_WRITEFUNCTION, HTTP_DiscardResponse);
+    curl_easy_setopt(up->curl, CURLOPT_CONNECTTIMEOUT, 10L);
+    // give up only if it stalls: below 512 B/s for a minute
+    curl_easy_setopt(up->curl, CURLOPT_LOW_SPEED_LIMIT, 512L);
+    curl_easy_setopt(up->curl, CURLOPT_LOW_SPEED_TIME, 60L);
+    if (max_kbps > 0) {
+        curl_easy_setopt(up->curl, CURLOPT_MAX_SEND_SPEED_LARGE,
+                (curl_off_t)max_kbps * 1024);
+    }
+    curl_easy_setopt(up->curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(up->curl, CURLOPT_USERAGENT, "OpenTDM (" OPENTDM_VERSION ")");
+
+    if (g_http_proxy->string[0]) {
+        curl_easy_setopt(up->curl, CURLOPT_PROXY, g_http_proxy->string);
+    } else {
+        curl_easy_setopt(up->curl, CURLOPT_PROXY, "");
+        curl_easy_setopt(up->curl, CURLOPT_NOPROXY, "*");
+    }
+    if (g_http_bind->string[0]) {
+        curl_easy_setopt(up->curl, CURLOPT_INTERFACE, g_http_bind->string);
+    }
+
+    curl_easy_setopt(up->curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(up->curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    // the MegaHealth API host was resolved at map load: never block on DNS
+    if (mh_resolve_list && mh_resolved_url[0]
+            && !strncmp(url, mh_resolved_url, strlen(mh_resolved_url))) {
+        curl_easy_setopt(up->curl, CURLOPT_RESOLVE, mh_resolve_list);
+    }
+    HTTP_SetCA(up->curl);
+    curl_easy_setopt(up->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(up->curl, CURLOPT_FOLLOWLOCATION, 0L);
+    if (g_http_debug->value) {
+        curl_easy_setopt(up->curl, CURLOPT_DEBUGFUNCTION, CURL_Debug);
+        curl_easy_setopt(up->curl, CURLOPT_VERBOSE, 1L);
+    }
+
+    if (curl_multi_add_handle(multi, up->curl) != CURLM_OK) {
+        curl_easy_cleanup(up->curl);
+        up->curl = NULL;
+        curl_slist_free_all(up->headers);
+        up->headers = NULL;
+        fclose(up->fp);
+        up->fp = NULL;
+        return false;
+    }
+
+    up->inuse = true;
+    handleCount++;
+    return true;
+}
+
+/**
+ * Asynchronously POST a JSON body to <base_url><path> and call cb with the
+ * response once it completes (on a later server frame).
+ *
+ * cb receives http_code 0 on transport errors (DNS, timeout, refused...).
+ * Returns false if the request could not be queued (cb is not called).
+ */
+qboolean HTTP_ApiPost(const char *base_url, const char *path,
+        const char *bearer, const char *json, edict_t *initiator,
+        http_api_cb_t cb, int ctx) {
+    apirequest_t *req = NULL;
+    unsigned i;
+    char auth[300];
+
+    if (!g_http_enabled->value || !base_url || !base_url[0]) {
+        return false;
+    }
+
+    if (strlen(json) >= MAX_API_PAYLOAD) {
+        gi.dprintf("HTTP_ApiPost: payload too large for %s\n", path);
+        return false;
+    }
+
+    for (i = 0; i < MAX_API_REQUESTS; i++) {
+        if (!api_requests[i].inuse) {
+            req = &api_requests[i];
             break;
         }
     }
 
-    if (!ph) {
-        gi.dprintf("HTTP_PostMatchEvent: No free POST handles available.\n");
-        return;
+    if (!req) {
+        gi.dprintf("HTTP_ApiPost: no free request slots for %s\n", path);
+        return false;
     }
 
-    hostname = gi.cvar("hostname", "unknown", 0);
-    map_name = level.mapname;
+    memset(req, 0, sizeof(*req));
+    req->payload = malloc(strlen(json) + 1);
+    if (!req->payload) {
+        return false;
+    }
+    strcpy(req->payload, json);
+    Com_sprintf(req->url, sizeof(req->url), "%s%s", base_url, path);
+    req->initiator = initiator;
+    req->uniqueid = (initiator && initiator->client)
+            ? initiator->client->pers.uniqueid : 0;
+    req->callback = cb;
+    req->ctx = ctx;
 
-    // Build JSON payload (stored in handle to persist during async operation)
-    Com_sprintf(ph->payload, sizeof(ph->payload),
-        "{"
-        "\"event\":\"%s\","
-        "\"match_id\":\"%s\","
-        "\"server\":\"%s\","
-        "\"map\":\"%s\","
-        "\"team_a\":\"%s\","
-        "\"team_b\":\"%s\","
-        "\"score_a\":%d,"
-        "\"score_b\":%d,"
-        "\"forfeit\":%s"
-        "}",
-        event_type,
-        match_id,
-        hostname->string,
-        map_name,
-        team_a,
-        team_b,
-        score_a,
-        score_b,
-        forfeit ? "true" : "false"
-    );
-
-    Q_strncpy(ph->url, g_api_url->string, sizeof(ph->url) - 1);
-
-    if (g_http_debug->value) {
-        gi.dprintf("HTTP_PostMatchEvent: URL=%s Payload=%s\n", ph->url, ph->payload);
+    req->curl = curl_easy_init();
+    if (!req->curl) {
+        gi.dprintf("HTTP_ApiPost: curl_easy_init failed.\n");
+        free(req->payload);
+        req->payload = NULL;
+        return false;
     }
 
-    ph->curl = curl_easy_init();
-    if (!ph->curl) {
-        gi.dprintf("HTTP_PostMatchEvent: curl_easy_init failed.\n");
-        return;
+    req->headers = curl_slist_append(NULL, "Content-Type: application/json");
+    req->headers = curl_slist_append(req->headers, "Accept: application/json");
+    if (bearer && bearer[0]) {
+        Com_sprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+        req->headers = curl_slist_append(req->headers, auth);
     }
 
-    // Setup headers
-    ph->headers = NULL;
-    ph->headers = curl_slist_append(ph->headers, "Content-Type: application/json");
+    curl_easy_setopt(req->curl, CURLOPT_URL, req->url);
+    curl_easy_setopt(req->curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(req->curl, CURLOPT_POSTFIELDS, req->payload);
+    curl_easy_setopt(req->curl, CURLOPT_HTTPHEADER, req->headers);
+    curl_easy_setopt(req->curl, CURLOPT_TIMEOUT, 8L);
+    curl_easy_setopt(req->curl, CURLOPT_CONNECTTIMEOUT, 4L);
+    curl_easy_setopt(req->curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(req->curl, CURLOPT_USERAGENT, "OpenTDM-MegaHealth (" OPENTDM_VERSION ")");
+    curl_easy_setopt(req->curl, CURLOPT_WRITEFUNCTION, HTTP_ApiRecv);
+    curl_easy_setopt(req->curl, CURLOPT_WRITEDATA, req);
 
-    // Configure curl options
-    curl_easy_setopt(ph->curl, CURLOPT_URL, ph->url);
-    curl_easy_setopt(ph->curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_POSTFIELDS, ph->payload);
-    curl_easy_setopt(ph->curl, CURLOPT_HTTPHEADER, ph->headers);
-    curl_easy_setopt(ph->curl, CURLOPT_TIMEOUT, 10L);
-    curl_easy_setopt(ph->curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(ph->curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_USERAGENT, "OpenTDM (" OPENTDM_VERSION ")");
-
-    // Discard response body
-    curl_easy_setopt(ph->curl, CURLOPT_WRITEFUNCTION, HTTP_DiscardResponse);
-
-    // Proxy settings
     if (g_http_proxy->string[0]) {
-        curl_easy_setopt(ph->curl, CURLOPT_PROXY, g_http_proxy->string);
+        curl_easy_setopt(req->curl, CURLOPT_PROXY, g_http_proxy->string);
     } else {
-        curl_easy_setopt(ph->curl, CURLOPT_PROXY, "");
-        curl_easy_setopt(ph->curl, CURLOPT_NOPROXY, "*");
+        curl_easy_setopt(req->curl, CURLOPT_PROXY, "");
+        curl_easy_setopt(req->curl, CURLOPT_NOPROXY, "*");
     }
 
-    // Bind to specific interface if configured
     if (g_http_bind->string[0]) {
-        curl_easy_setopt(ph->curl, CURLOPT_INTERFACE, g_http_bind->string);
+        curl_easy_setopt(req->curl, CURLOPT_INTERFACE, g_http_bind->string);
     }
 
-    // SSL settings - verify by default (secure)
-    curl_easy_setopt(ph->curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_SSL_VERIFYHOST, 2L);
+    curl_easy_setopt(req->curl, CURLOPT_SSL_VERIFYPEER, 1L);
+    curl_easy_setopt(req->curl, CURLOPT_SSL_VERIFYHOST, 2L);
 
-    // Use pre-resolved DNS to avoid blocking during match
-    if (api_resolve_list) {
-        curl_easy_setopt(ph->curl, CURLOPT_RESOLVE, api_resolve_list);
+    if (mh_resolve_list && !strcmp(base_url, mh_resolved_url)) {
+        curl_easy_setopt(req->curl, CURLOPT_RESOLVE, mh_resolve_list);
     }
 
-    // Set CA bundle path for static libcurl (try common locations)
-#ifdef _WIN32
-    // Windows uses schannel by default which uses system certs
-#else
-    // Try common CA bundle locations on Linux
-    if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/ssl/certs/ca-certificates.crt");
-    } else if (access("/etc/pki/tls/certs/ca-bundle.crt", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/pki/tls/certs/ca-bundle.crt");
-    } else if (access("/etc/ssl/ca-bundle.pem", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/ssl/ca-bundle.pem");
-    }
-#endif
+    HTTP_SetCA(req->curl);
 
-    // HTTP/1.1, no redirects
-    curl_easy_setopt(ph->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(ph->curl, CURLOPT_FOLLOWLOCATION, 0L);
+    curl_easy_setopt(req->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
+    curl_easy_setopt(req->curl, CURLOPT_FOLLOWLOCATION, 0L);
 
-    // Debug output if enabled
     if (g_http_debug->value) {
-        curl_easy_setopt(ph->curl, CURLOPT_DEBUGFUNCTION, CURL_Debug);
-        curl_easy_setopt(ph->curl, CURLOPT_VERBOSE, 1L);
+        curl_easy_setopt(req->curl, CURLOPT_DEBUGFUNCTION, CURL_Debug);
+        curl_easy_setopt(req->curl, CURLOPT_VERBOSE, 1L);
+        gi.dprintf("HTTP_ApiPost: %s %.300s\n", req->url, req->payload);
     }
 
-    // Add to multi handle for async processing
-    if (curl_multi_add_handle(multi, ph->curl) != CURLM_OK) {
-        gi.dprintf("HTTP_PostMatchEvent: curl_multi_add_handle failed.\n");
-        curl_easy_cleanup(ph->curl);
-        ph->curl = NULL;
-        curl_slist_free_all(ph->headers);
-        ph->headers = NULL;
-        return;
+    if (curl_multi_add_handle(multi, req->curl) != CURLM_OK) {
+        gi.dprintf("HTTP_ApiPost: curl_multi_add_handle failed.\n");
+        curl_easy_cleanup(req->curl);
+        req->curl = NULL;
+        curl_slist_free_all(req->headers);
+        req->headers = NULL;
+        free(req->payload);
+        req->payload = NULL;
+        return false;
     }
 
-    ph->inuse = true;
+    req->inuse = true;
     handleCount++;
-
-    if (g_http_debug->value) {
-        gi.dprintf("HTTP_PostMatchEvent: Request queued for %s\n", event_type);
-    }
+    return true;
 }
 
 // Weapon names for JSON output
@@ -808,70 +1079,42 @@ static const char *weapon_names[] = {
 };
 
 /**
- * Escape a string for JSON (handles quotes and backslashes)
- */
-static void JSON_EscapeString(char *dest, const char *src, size_t dest_size) {
-    size_t i = 0;
-    size_t j = 0;
-
-    while (src[i] && j < dest_size - 2) {
-        if (src[i] == '"' || src[i] == '\\') {
-            dest[j++] = '\\';
-        }
-        dest[j++] = src[i++];
-    }
-    dest[j] = '\0';
-}
-
-/**
  * Send full match stats to web API at end of match
  */
-void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
+static qboolean HTTP_BuildMatchStats(matchinfo_t *match, qboolean forfeit,
+        const char *status, char *payload, size_t payload_size)
 {
-    posthandle_t *ph = NULL;
     unsigned i, w;
     cvar_t *hostname;
     char *p;
     size_t remaining;
     int written;
     teamplayer_t *player;
-    char escaped_name[64];
+    // a character takes up to 6 bytes escaped (\u00XX)
+    char escaped_name[sizeof(player->name) * 6];
+    char escaped_identity[sizeof(player->identity) * 6];
+    char escaped_host[1024];
+    char escaped_map[sizeof(match->mapname) * 6];
+    char escaped_demo[sizeof(game.mvd.filename) * 6];
+    char escaped_team_a[sizeof(match_rosters.team_a.names) * 6];
+    char escaped_team_b[sizeof(match_rosters.team_b.names) * 6];
     int total_damage_dealt, total_damage_received;
-
-    // Check if API URL is configured
-    if (!g_api_url->string[0]) {
-        if (g_http_debug->value) {
-            gi.dprintf("HTTP_PostMatchEndWithStats: g_api_url not set, skipping.\n");
-        }
-        return;
-    }
-
-    if (!g_http_enabled->value) {
-        return;
-    }
 
     if (!match || !match->teamplayers) {
         gi.dprintf("HTTP_PostMatchEndWithStats: No match data available.\n");
-        return;
-    }
-
-    // Find a free POST handle
-    for (i = 0; i < MAX_POST_HANDLES; i++) {
-        if (!post_handles[i].inuse) {
-            ph = &post_handles[i];
-            break;
-        }
-    }
-
-    if (!ph) {
-        gi.dprintf("HTTP_PostMatchEndWithStats: No free POST handles available.\n");
-        return;
+        return false;
     }
 
     hostname = gi.cvar("hostname", "unknown", 0);
 
-    p = ph->payload;
-    remaining = sizeof(ph->payload);
+    JSON_Escape(escaped_host, sizeof(escaped_host), hostname->string);
+    JSON_Escape(escaped_map, sizeof(escaped_map), match->mapname);
+    JSON_Escape(escaped_demo, sizeof(escaped_demo), game.mvd.filename);
+    JSON_Escape(escaped_team_a, sizeof(escaped_team_a), match_rosters.team_a.names);
+    JSON_Escape(escaped_team_b, sizeof(escaped_team_b), match_rosters.team_b.names);
+
+    p = payload;
+    remaining = payload_size;
 
     // Start JSON - match metadata
     written = snprintf(p, remaining,
@@ -882,8 +1125,10 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
         "\"map\":\"%s\","
         "\"mode\":%d,"
         "\"timelimit\":%d,"
+        "\"status\":\"%s\","
         "\"forfeit\":%s,"
         "\"demo\":\"%s\","
+        "\"lineup\":{\"a\":%d,\"b\":%d},"
         "\"teams\":{"
             "\"a\":{\"name\":\"%s\",\"score\":%d},"
             "\"b\":{\"name\":\"%s\",\"score\":%d}"
@@ -891,23 +1136,25 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
         "\"winner\":\"%s\","
         "\"players\":[",
         match->match_id,
-        hostname->string,
-        match->mapname,
+        escaped_host,
+        escaped_map,
         match->game_mode,
         match->timelimit,
+        status,
         forfeit ? "true" : "false",
-        game.mvd.filename,
-        match_rosters.team_a.names,
+        escaped_demo,
+        match->lineup[TEAM_A],
+        match->lineup[TEAM_B],
+        escaped_team_a,
         match->scores[TEAM_A],
-        match_rosters.team_b.names,
+        escaped_team_b,
         match->scores[TEAM_B],
-        match->winning_team == TEAM_A ? "a" :
-            (match->winning_team == TEAM_B ? "b" : "tie")
+        MH_Winner(match, status)
     );
 
     if (written < 0 || (size_t)written >= remaining) {
         gi.dprintf("HTTP_PostMatchEndWithStats: Buffer overflow in header.\n");
-        return;
+        return false;
     }
     p += written;
     remaining -= written;
@@ -924,14 +1171,19 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
             total_damage_received += player->damage_received[w];
         }
 
-        JSON_EscapeString(escaped_name, player->name, sizeof(escaped_name));
+        JSON_Escape(escaped_name, sizeof(escaped_name), player->name);
+        JSON_Escape(escaped_identity, sizeof(escaped_identity), player->identity);
 
         // Player base stats
         written = snprintf(p, remaining,
             "%s{"
             "\"name\":\"%s\","
+            "\"identity\":\"%s\","
             "\"team\":\"%s\","
+            "\"started\":%s,"
             "\"ping\":%u,"
+            "\"finished\":%s,"
+            "\"played_secs\":%d,"
             "\"kills\":{\"enemy\":%u,\"team\":%u,\"self\":%u},"
             "\"deaths\":%u,"
             "\"telefrags\":%u,"
@@ -943,8 +1195,14 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
             "\"weapons\":{",
             i > 0 ? "," : "",
             escaped_name,
+            escaped_identity,
             player->team == TEAM_A ? "a" : "b",
+            player->started ? "true" : "false",
             player->ping,
+            (player->client && player->client->inuse
+                    && player->client->client->pers.team == player->team)
+                    ? "true" : "false",
+            FRAMES_TO_SECS(player->played_frames),
             player->enemy_kills,
             player->team_kills,
             player->suicides,
@@ -966,7 +1224,7 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
 
         if (written < 0 || (size_t)written >= remaining) {
             gi.dprintf("HTTP_PostMatchEndWithStats: Buffer overflow in player %d.\n", i);
-            return;
+            return false;
         }
         p += written;
         remaining -= written;
@@ -993,7 +1251,7 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
 
             if (written < 0 || (size_t)written >= remaining) {
                 gi.dprintf("HTTP_PostMatchEndWithStats: Buffer overflow in weapons.\n");
-                return;
+                return false;
             }
             p += written;
             remaining -= written;
@@ -1016,7 +1274,7 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
             player->items_collected[ITEM_ITEM_INVULNERABILITY]
         );
         if (written < 0 || (size_t)written >= remaining) {
-            return;
+            return false;
         }
         p += written;
         remaining -= written;
@@ -1026,97 +1284,87 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
     written = snprintf(p, remaining, "]}");
     if (written < 0 || (size_t)written >= remaining) {
         gi.dprintf("HTTP_PostMatchEndWithStats: Buffer overflow in footer.\n");
-        return;
+        return false;
     }
     p += written;
 
-    Q_strncpy(ph->url, g_api_url->string, sizeof(ph->url) - 1);
-
     if (g_http_debug->value) {
-        gi.dprintf("HTTP_PostMatchEndWithStats: Payload size=%d bytes\n",
-                   (int)(p - ph->payload));
+        gi.dprintf("HTTP_PostMatchEndWithStats: Payload size=%d bytes, %d players\n",
+                   (int)(p - payload), match->num_teamplayers);
     }
 
-    ph->curl = curl_easy_init();
-    if (!ph->curl) {
-        gi.dprintf("HTTP_PostMatchEndWithStats: curl_easy_init failed.\n");
-        return;
+    return true;
+}
+
+/**
+ * A match is over (any reason): build the end of match stats and hand them to
+ * the MegaHealth live match stream, which sends them with the end event.
+ */
+void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit,
+        const char *status)
+{
+    static char payload[MH_STATS_MAX];
+
+    if (!HTTP_BuildMatchStats(match, forfeit, status, payload, sizeof(payload))) {
+        payload[0] = '\0';
     }
+    MH_MatchEnded(match, status, payload[0] ? payload : NULL);
+}
 
-    // Setup headers
-    ph->headers = NULL;
-    ph->headers = curl_slist_append(ph->headers, "Content-Type: application/json");
+/**
+ * POST a JSON body and wait for the answer (at most timeout_secs). Only for
+ * shutdown, when there is no next frame to finish an async request in.
+ * Returns the HTTP status, 0 on transport errors.
+ */
+int HTTP_ApiPostSync(const char *base_url, const char *path,
+        const char *bearer, const char *json, long timeout_secs)
+{
+    CURL *curl;
+    struct curl_slist *headers = NULL;
+    char url[512], auth[300];
+    long code = 0;
 
-    // Configure curl options
-    curl_easy_setopt(ph->curl, CURLOPT_URL, ph->url);
-    curl_easy_setopt(ph->curl, CURLOPT_POST, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_POSTFIELDS, ph->payload);
-    curl_easy_setopt(ph->curl, CURLOPT_HTTPHEADER, ph->headers);
-    curl_easy_setopt(ph->curl, CURLOPT_TIMEOUT, 15L);
-    curl_easy_setopt(ph->curl, CURLOPT_CONNECTTIMEOUT, 5L);
-    curl_easy_setopt(ph->curl, CURLOPT_NOSIGNAL, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_USERAGENT, "OpenTDM (" OPENTDM_VERSION ")");
-
-    // Discard response body
-    curl_easy_setopt(ph->curl, CURLOPT_WRITEFUNCTION, HTTP_DiscardResponse);
-
-    // Proxy settings
+    if (!g_http_enabled->value || !base_url || !base_url[0]) {
+        return 0;
+    }
+    curl = curl_easy_init();
+    if (!curl) {
+        return 0;
+    }
+    Com_sprintf(url, sizeof(url), "%s%s", base_url, path);
+    headers = curl_slist_append(headers, "Content-Type: application/json");
+    if (bearer && bearer[0]) {
+        Com_sprintf(auth, sizeof(auth), "Authorization: Bearer %s", bearer);
+        headers = curl_slist_append(headers, auth);
+    }
+    curl_easy_setopt(curl, CURLOPT_URL, url);
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, json);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+    curl_easy_setopt(curl, CURLOPT_TIMEOUT, timeout_secs);
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, timeout_secs);
+    curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, HTTP_DiscardResponse);
+    curl_easy_setopt(curl, CURLOPT_USERAGENT, "OpenTDM-MegaHealth (" OPENTDM_VERSION ")");
     if (g_http_proxy->string[0]) {
-        curl_easy_setopt(ph->curl, CURLOPT_PROXY, g_http_proxy->string);
+        curl_easy_setopt(curl, CURLOPT_PROXY, g_http_proxy->string);
     } else {
-        curl_easy_setopt(ph->curl, CURLOPT_PROXY, "");
-        curl_easy_setopt(ph->curl, CURLOPT_NOPROXY, "*");
+        curl_easy_setopt(curl, CURLOPT_PROXY, "");
+        curl_easy_setopt(curl, CURLOPT_NOPROXY, "*");
     }
-
-    // Bind to specific interface if configured
     if (g_http_bind->string[0]) {
-        curl_easy_setopt(ph->curl, CURLOPT_INTERFACE, g_http_bind->string);
+        curl_easy_setopt(curl, CURLOPT_INTERFACE, g_http_bind->string);
     }
-
-    // SSL settings
-    curl_easy_setopt(ph->curl, CURLOPT_SSL_VERIFYPEER, 1L);
-    curl_easy_setopt(ph->curl, CURLOPT_SSL_VERIFYHOST, 2L);
-
-    // Use pre-resolved DNS to avoid blocking during match
-    if (api_resolve_list) {
-        curl_easy_setopt(ph->curl, CURLOPT_RESOLVE, api_resolve_list);
+    if (mh_resolve_list && !strcmp(base_url, mh_resolved_url)) {
+        curl_easy_setopt(curl, CURLOPT_RESOLVE, mh_resolve_list);
     }
-
-#ifndef _WIN32
-    if (access("/etc/ssl/certs/ca-certificates.crt", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/ssl/certs/ca-certificates.crt");
-    } else if (access("/etc/pki/tls/certs/ca-bundle.crt", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/pki/tls/certs/ca-bundle.crt");
-    } else if (access("/etc/ssl/ca-bundle.pem", R_OK) == 0) {
-        curl_easy_setopt(ph->curl, CURLOPT_CAINFO, "/etc/ssl/ca-bundle.pem");
+    HTTP_SetCA(curl);
+    if (curl_easy_perform(curl) == CURLE_OK) {
+        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &code);
     }
-#endif
-
-    curl_easy_setopt(ph->curl, CURLOPT_HTTP_VERSION, CURL_HTTP_VERSION_1_1);
-    curl_easy_setopt(ph->curl, CURLOPT_FOLLOWLOCATION, 0L);
-
-    if (g_http_debug->value) {
-        curl_easy_setopt(ph->curl, CURLOPT_DEBUGFUNCTION, CURL_Debug);
-        curl_easy_setopt(ph->curl, CURLOPT_VERBOSE, 1L);
-    }
-
-    // Add to multi handle
-    if (curl_multi_add_handle(multi, ph->curl) != CURLM_OK) {
-        gi.dprintf("HTTP_PostMatchEndWithStats: curl_multi_add_handle failed.\n");
-        curl_easy_cleanup(ph->curl);
-        ph->curl = NULL;
-        curl_slist_free_all(ph->headers);
-        ph->headers = NULL;
-        return;
-    }
-
-    ph->inuse = true;
-    handleCount++;
-
-    if (g_http_debug->value) {
-        gi.dprintf("HTTP_PostMatchEndWithStats: Request queued with %d players.\n",
-                   match->num_teamplayers);
-    }
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    return (int)code;
 }
 #else
 
@@ -1124,6 +1372,9 @@ void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit)
  *
  */
 void HTTP_RunDownloads(void) {
+}
+
+void HTTP_Shutdown(void) {
 }
 
 /**
@@ -1153,29 +1404,31 @@ void HTTP_ResolveOTDMServer(void) {
 /**
  *
  */
-void HTTP_ResolveAPIServer(void) {
+void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit,
+        const char *status) {
+    (void)forfeit;
+    MH_MatchEnded(match, status, NULL);
+}
+int HTTP_ApiPostSync(const char *base_url, const char *path,
+        const char *bearer, const char *json, long timeout_secs) {
+    (void)base_url; (void)path; (void)bearer; (void)json; (void)timeout_secs;
+    return 0;
+}
+void HTTP_ResolveMHServer(const char *url) {
+    (void)url;
 }
 
-/**
- *
- */
-void HTTP_PostMatchEvent(const char *event_type, const char *match_id,
-                         const char *team_a, const char *team_b,
-                         int score_a, int score_b, qboolean forfeit) {
-    (void)event_type;
-    (void)match_id;
-    (void)team_a;
-    (void)team_b;
-    (void)score_a;
-    (void)score_b;
-    (void)forfeit;
+qboolean HTTP_ApiPost(const char *base_url, const char *path,
+        const char *bearer, const char *json, edict_t *initiator,
+        http_api_cb_t cb, int ctx) {
+    (void)base_url; (void)path; (void)bearer; (void)json;
+    (void)initiator; (void)cb; (void)ctx;
+    return false;
+}
+qboolean HTTP_UploadFile(const char *url, const char *bearer, const char *path,
+        long max_kbps, http_upload_cb_t done) {
+    (void)url; (void)bearer; (void)path; (void)max_kbps; (void)done;
+    return false;
 }
 
-/**
- *
- */
-void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit) {
-    (void)match;
-    (void)forfeit;
-}
 #endif

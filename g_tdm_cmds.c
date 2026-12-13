@@ -20,6 +20,7 @@
 
 #include "g_local.h"
 #include "g_tdm.h"
+#include "g_mh.h"
 #include "g_svcmds.h"
 
 /**
@@ -42,7 +43,7 @@ qboolean TDM_RateLimited(edict_t *ent, int penalty) {
 static void TDM_ForceReady_f(qboolean status) {
     edict_t *ent;
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -121,6 +122,7 @@ void TDM_Commands_f(edict_t *ent) {
     gi.cprintf(ent, PRINT_HIGH, "General\n"
             "-------\n"
             "menu           Show OpenTDM menu\n"
+            "identify       Show the code to enter on the MegaHealth site\n"
             "join           Join a team\n"
             "vote           Propose new settings\n"
             "accept         Accept a team invite\n"
@@ -348,6 +350,7 @@ void TDM_Changemap_f(edict_t *ent) {
     // checkmap checks length
     strcpy(level.nextmap, mapname);
     gi.bprintf(PRINT_HIGH, "New map: %s\n", mapname);
+    TDM_AbortMatchForMapChange();
     EndDMLevel();
 }
 
@@ -424,7 +427,7 @@ void TDM_Overtime_f(edict_t *ent) {
 }
 
 /**
- * End the match
+ * End the match, without a result: nobody wins or loses it
  */
 void TDM_Break_f(edict_t *ent) {
     if (tdm_match_status < MM_PLAYING || tdm_match_status == MM_SCOREBOARD) {
@@ -432,7 +435,7 @@ void TDM_Break_f(edict_t *ent) {
     }
     gi.bprintf(PRINT_HIGH, "%s has ended the match.\n",
             ent->client->pers.netname);
-    TDM_EndMatch();
+    TDM_AbortMatch();
 }
 
 /**
@@ -1032,7 +1035,7 @@ void TDM_Teamname_f(edict_t *ent) {
     //quotes and escape char as they can mess up the scoreboard program.
     i = 0;
     do {
-        if (value[i] < 32 || value[i] == '"') {
+        if (value[i] < 32 || value[i] > 126 || value[i] == '"') {
             gi.cprintf(ent, PRINT_HIGH,
                     "Invalid team name, must not contain color text or quotes.\n");
             return;
@@ -1260,6 +1263,11 @@ void TDM_PickPlayer_f(edict_t *ent) {
             return;
         }
 
+        // MegaHealth: only identified players can play
+        if (!MH_TeamAllowed(victim, ent)) {
+            return;
+        }
+
         gi.bprintf(PRINT_CHAT, "%s picked %s for team '%s'.\n",
                 ent->client->pers.netname, victim->client->pers.netname,
                 teaminfo[team].name);
@@ -1279,6 +1287,11 @@ void TDM_PickPlayer_f(edict_t *ent) {
 void TDM_Accept_f(edict_t *ent) {
     if (!ent->client->resp.last_invited_by) {
         gi.cprintf(ent, PRINT_HIGH, "No invite to accept!\n");
+        return;
+    }
+
+    // MegaHealth: only identified players can play
+    if (!MH_TeamAllowed(ent, NULL)) {
         return;
     }
 
@@ -1360,6 +1373,11 @@ void TDM_Talk_f(edict_t *ent) {
     edict_t *victim;
     int i;
     size_t len, total;
+
+    // MegaHealth: only identified players can chat
+    if (!MH_ChatAllowed(ent)) {
+        return;
+    }
 
     if (gi.argc() < 3) {
         gi.cprintf(ent, PRINT_HIGH, "Usage: %s <name/id> message\n",
@@ -1811,7 +1829,7 @@ void TDM_CheckSafety(void) {
         return;
     }
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -2072,15 +2090,13 @@ void TDM_Ghost_f(edict_t *ent) {
         return;
     }
 
-    code = strtoul(gi.args(), NULL, 0);
-    if (TDM_RateLimited(ent, 2)) {
+    code = strtoul(gi.args(), NULL, 10);
+    if (TDM_RateLimited(ent, SECS_TO_FRAMES(2))) {
         return;
     }
 
-    if (!TDM_ProcessJoinCode(ent, code)) {
-        gi.cprintf(ent, PRINT_HIGH,
-                "No client information found for code %u.\n", code);
-        return;
+    if (!code || !TDM_RejoinSpectator(ent, code)) {
+        gi.cprintf(ent, PRINT_HIGH, "Could not rejoin with code %u.\n", code);
     }
 }
 
@@ -2646,6 +2662,15 @@ void TDM_ShuffleSmartMaps_f(edict_t *ent) {
  * Process TDM commands (from ClientCommand)
  */
 qboolean TDM_Command(const char *cmd, edict_t *ent) {
+    // MegaHealth identity commands work in every match state
+    if (!Q_stricmp(cmd, "identify") || !Q_stricmp(cmd, "login")) {
+        MH_Identify_f(ent);
+        return true;
+    } else if (!Q_stricmp(cmd, "mhstatus")) {
+        MH_Status_f(ent);
+        return true;
+    }
+
     if (ent->client->pers.admin) {
         if (!Q_stricmp(cmd, "forceready") || !Q_stricmp(cmd, "readyall")
                 || !Q_stricmp(cmd, "allready")

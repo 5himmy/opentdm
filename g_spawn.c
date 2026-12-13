@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "g_local.h"
+#include "g_mh.h"
 #include "g_tdm.h"
 
 typedef struct {
@@ -581,6 +582,9 @@ void SpawnEntities(const char *mapname, const char *entities,
         const char *spawnpoint) {
     int i;
 
+    // map changed under a running match (rcon / console map command)
+    TDM_AbortMatchForMapChange();
+
     num_spawned_entities = 0;
     gi.FreeTags(TAG_LEVEL);
     memset(&level, 0, sizeof(level));
@@ -597,6 +601,7 @@ void SpawnEntities(const char *mapname, const char *entities,
     ParseEntityString(false);
     SetPowerupRespawnDelay();
     TDM_MapChanged();
+    MH_LevelInit();
 }
 
 const char* TDM_CreatePlayerDmStatusBar(edict_t *player);

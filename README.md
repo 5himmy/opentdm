@@ -2,6 +2,12 @@
 
 OpenTDM is an open source team deathmatch and duel mod for Quake II. Origially written by r1ch
 
+This is the fork that MegaHealth servers run. It protects registered nicks and sends
+matches, stats and demos to the MegaHealth site; without a server key it plays like the
+[original](https://github.com/packetflinger/opentdm).
+
+**Want to run a MegaHealth server?** Follow [MEGAHEALTH.md](MEGAHEALTH.md).
+
 ## Client Commands
 `commands` Show available commands
 
@@ -140,7 +146,7 @@ Value | Description
 1 | *Whisper* - players can talk, spectators can talk to each other
 2 | *Shutup* - only player can talk, specs are muted
 
-`break` End the current match
+`break` End the current match without a result
 
 `time/hold` Pause the current match
 
@@ -338,7 +344,7 @@ Value | Description
 
 `g_motd_message <string>` Sets message of the day
 
-`g_allow_name_change_during_match <0/1>` Players can't/can change names during match, *default: 1*
+`g_allow_name_change_during_match <0/1>` Players can't/can change names during match, *default: 1*. On a MegaHealth server with `mh_teams_verified_only 1` players on a team never can
 
 `g_http_enabled <0/1>` Disables/Enables HTTP support for webconfigs, webstats, *default: 1*
 
@@ -480,3 +486,14 @@ Int Value | String Value | Description
 256 | `rg` or `rail` | Railgun
 512 | `bfg` or `10k` | BFG10K
 
+
+## MegaHealth
+
+This fork can protect nicks registered on the MegaHealth network: a player using
+someone else's registered name is shown as `name[FAKE]` until the 6 digit code shown
+in game is entered on the website. Configure with `mh_api_url`, `mh_api_key` and
+`mh_site_url`, see [MEGAHEALTH.md](MEGAHEALTH.md). Without these cvars it is off.
+
+`identify/login` Show the code to identify your registered MegaHealth nick
+
+`mhstatus` Show your MegaHealth status

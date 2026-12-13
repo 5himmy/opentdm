@@ -1,7 +1,7 @@
 /*.d
 /*.o
+/.version
 /game*.so
 /game*.dll
 /tags
 /TAGS
-CLAUDE.md

@@ -238,14 +238,17 @@ void TDM_ApplyVote(void) {
         gi.bprintf(PRINT_CHAT, "Restarting the match...\n");
 
         //end the current match on the API before starting a new one
-        HTTP_PostMatchEndWithStats(&current_matchinfo, false);
+        TDM_ReportUnfinished("restarted");
+
+        //its demo ends here, the countdown starts a new one
+        TDM_CloseMatchMVD();
 
         //ugly, but we need to free dynamic memory since the match start allocs a new array
         gi.TagFree(current_matchinfo.teamplayers);
         current_matchinfo.teamplayers = NULL;
 
         //clear stale teamplayerinfo pointers
-        for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+        FOREACH_CLIENT(ent) {
             if (ent->inuse) {
                 ent->client->resp.teamplayerinfo = NULL;
                 ent->client->resp.score = 0;
@@ -290,7 +293,7 @@ void TDM_ApplyVote(void) {
 
     if (vote.flags & VOTE_ABORT) {
         abort: gi.bprintf(PRINT_CHAT, "Match aborted.\n");
-        TDM_EndMatch();
+        TDM_AbortMatch();
     }
 
     if (vote.flags & VOTE_BUGS) {
@@ -306,6 +309,11 @@ void TDM_ApplyVote(void) {
     if (vote.flags & VOTE_1V1_SPAWNMODE) {
         sprintf(value, "%d", vote.spawn_mode);
         g_1v1_spawn_mode = gi.cvar_set("g_1v1_spawn_mode", value);
+    }
+
+    if (vote.flags & VOTE_SWAPPLAYERS) {
+        gi.bprintf(PRINT_HIGH, "Swapping players\n");
+        TDM_SwapPlayers(vote.swap1, vote.swap2);
     }
 
     vote.applying = false;
@@ -326,7 +334,7 @@ void TDM_UpdateVoteConfigString(void) {
     *vote_string = 0;
 
     if (vote.active) {
-        for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+        FOREACH_CLIENT(ent) {
             if (!ent->inuse) {
                 continue;
             }
@@ -621,6 +629,14 @@ static void TDM_AnnounceVote(void) {
             strcat(what, "disable timeout limit");
         }
     }
+
+    if (vote.flags & VOTE_SWAPPLAYERS) {
+        if (what[0]) {
+            strcat(what, ", ");
+        }
+        strcat(what, va("swap teams for %s and %s", NAME(vote.swap1), NAME(vote.swap2)));
+    }
+
     vote.vote_string = what;
     gi.bprintf(PRINT_HIGH, "%s%s\n", message, what);
     if (g_vote_attention->value) {
@@ -648,7 +664,7 @@ void TDM_RemoveVote(void) {
     vote.last_initiator = initiator;
     vote.last_vote_end_frame = level.framenum;
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -2106,7 +2122,8 @@ void TDM_Vote_f(edict_t *ent) {
                     "  weapontimer <0/1>\n"
                     "  timeoutlimit <integer> (per player; 0 == unlimited)\n"
                     "  timeoutcaptain <0/1>\n"
-                    "  smartmap [#] (# is players per team, optional)\n");
+                    "  smartmap [#] (# is players per team, optional)\n"
+                    "  swap <player1_ID> <player2_ID> (use \"players\" cmd to see IDs)\n");
             return;
         }
 
@@ -2221,6 +2238,8 @@ void TDM_Vote_f(edict_t *ent) {
         started_new_vote = TDM_VoteTimeoutCaptain(ent);
     } else if (!Q_stricmp(cmd, "smartmap")) {
         started_new_vote = TDM_VoteSmartMap(ent);
+    } else if (!Q_stricmp(cmd, "swap")) {
+        started_new_vote = TDM_VoteSwapPlayers(ent);
     } else if (!Q_stricmp(cmd, "yes")) {
         TDM_Vote_X(ent, VOTE_YES, "YES");
     } else if (!Q_stricmp(cmd, "no")) {
@@ -2256,7 +2275,7 @@ void TDM_CheckVote(void) {
         return;
     }
 
-    for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++) {
+    FOREACH_CLIENT(ent) {
         if (!ent->inuse) {
             continue;
         }
@@ -2698,6 +2717,10 @@ qboolean TDM_VoteSmartMap(edict_t *ent) {
     }
 
     value = TDM_GetSmartMap(arg);
+    if (value == NULL) {
+        gi.cprintf(ent, PRINT_HIGH, "Smartmap isn't setup properly on this server\n");
+        return false;
+    }
     while (!strcmp(level.mapname, value)) {
         value = TDM_GetSmartMap(arg);
     }
@@ -2730,4 +2753,129 @@ qboolean TDM_VoteSmartMap(edict_t *ent) {
     vote.flags |= VOTE_MAP;
 
     return true;
+}
+
+/**
+ * Exchange team memberships for two players for balancing teams.
+ */
+qboolean TDM_VoteSwapPlayers(edict_t *ent) {
+    if (!((int) g_vote_mask->value & VOTE_SWAPPLAYERS)
+            && !ent->client->pers.admin) {
+        gi.cprintf(ent, PRINT_HIGH, "Voting for player swapping is not allowed on this server.\n");
+        return false;
+    }
+
+    if (tdm_match_status != MM_WARMUP) {
+        gi.cprintf(ent, PRINT_HIGH, "You can't swap players while a match is in progress.\n");
+        return false;
+    }
+
+    if (!ent->client->pers.team && !ent->client->pers.admin) {
+        gi.cprintf(ent, PRINT_HIGH, "Only team players can vote for a player swap.\n");
+        return false;
+    }
+    if (gi.argc() < 4) {
+        gi.cprintf(ent, PRINT_HIGH, "Too few arguments. Usage: vote swap <p1> <p2>\n");
+        return false;
+    }
+
+    vote.flags |= VOTE_SWAPPLAYERS;
+    vote.swap1 = argToPlayer(gi.argv(2));
+    vote.swap2 = argToPlayer(gi.argv(3));
+
+    if (vote.swap1 == vote.swap2) {
+        gi.cprintf(ent, PRINT_HIGH, "Can't swap the same player.\n");
+        return false;
+    }
+    if (!vote.swap1 || !vote.swap2) {
+        gi.cprintf(ent, PRINT_HIGH, "Unable to uniquely resolve all players for swapping.\n");
+        return false;
+    }
+    if (!vote.swap1->client || !vote.swap2->client) {
+        gi.cprintf(ent, PRINT_HIGH, "Unable to uniquely resolve all players for swapping.\n");
+        return false;
+    }
+    if (TEAM(vote.swap1) == TEAM_SPEC) {
+        gi.cprintf(ent, PRINT_HIGH, "%s is a spectator and not swappable.\n", NAME(vote.swap1));
+        return false;
+    }
+    if (TEAM(vote.swap2) == TEAM_SPEC) {
+        gi.cprintf(ent, PRINT_HIGH, "%s is a spectator and not swappable.\n", NAME(vote.swap2));
+        return false;
+    }
+    if (TEAMMATES(vote.swap1, vote.swap2)) {
+        gi.cprintf(ent, PRINT_HIGH, "%s and %s are teammates and not swappable.\n", NAME(vote.swap1), NAME(vote.swap2));
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Resolve a player ID supplied by a client into that player's edict_t pointer.
+ */
+edict_t *argToPlayer(char *arg) {
+    int id;
+    char *endptr;
+    edict_t *found;
+
+    if (arg[0] == 0) {
+        return NULL;
+    }
+    id = strtol(arg, &endptr, 10);
+
+    // not a player id given, assume it's a name
+    if (id == 0 && Q_stricmp(arg, "0") != 0) {
+        found = TDM_PlayerNameToEntity(arg);
+        if (found && found->inuse) {
+            return found;
+        } else {
+            return NULL;
+        }
+    }
+    if (id < 0 || id > game.maxclients) {
+        return NULL;
+    }
+    found = ENTITY(id + 1); // ent 0 is world, player 0 is ent 1...
+    if (found->inuse) {
+        return found;
+    }
+    return NULL;
+}
+
+/**
+ * Do the actual changing of the teams.
+ *
+ * Do all the sanity checks again because this is run at the time the vote is
+ * applied which could be 30s+ after the initial vote proposal. In that time
+ * the target players could switch teams, go spec or just quit.
+ */
+void TDM_SwapPlayers(edict_t *p1, edict_t *p2) {
+    if (!p1 || !p2) {
+        gi.bprintf(PRINT_HIGH, "Swap player failed, unable to resolve valid player\n");
+        return;
+    }
+    if (!p1->inuse || !p2->inuse) {
+        gi.bprintf(PRINT_HIGH, "Swap player failed, player edict not in use\n");
+        return;
+    }
+    if (p1->client->pers.team == TEAM_SPEC) {
+        gi.bprintf(PRINT_HIGH, "Swap player failed, %s is a spectator\n", NAME(p1));
+        return;
+    }
+    if (p2->client->pers.team == TEAM_SPEC) {
+        gi.bprintf(PRINT_HIGH, "Swap player failed, %s is a spectator\n", NAME(p2));
+        return;
+    }
+    if (TEAMMATES(p1, p2)) {
+        gi.bprintf(PRINT_HIGH, "Swap player failed, %s and %s are team mates\n", NAME(p1), NAME(p2));
+        return;
+    }
+
+    if (TEAM(p1) == TEAM_A) {
+        JoinTeam2(p1);
+        JoinTeam1(p2);
+    } else {
+        JoinTeam1(p1);
+        JoinTeam2(p2);
+    }
 }

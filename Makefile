@@ -7,11 +7,19 @@ ifndef CPU
 endif
 
 ifndef REV
-    REV := $(shell git rev-list HEAD | wc -l | tr -d " ")
+    REV := $(shell git rev-list HEAD 2>/dev/null | wc -l | tr -d " ")
 endif
 
 ifndef VER
-    VER := r$(REV)~$(shell git rev-parse --short HEAD)
+    # the last commit that changed the mod, "+" when there are changes on top
+    COMMIT := $(shell git log -1 --format=%h -- . 2>/dev/null)
+    ifneq ($(COMMIT),)
+        COMMIT := $(COMMIT)$(shell git status --porcelain -- . 2>/dev/null | grep -q . && echo +)
+    else
+        # no git here: "git archive" filled in its commit
+        COMMIT := $(shell grep -E '^[0-9a-f]+$$' COMMIT || echo unknown)
+    endif
+    VER := megahealth-$(COMMIT)
 endif
 
 CC ?= gcc
@@ -19,14 +27,18 @@ WINDRES ?= windres
 STRIP ?= strip
 RM ?= rm -f
 
-CFLAGS ?= -O2 -fno-strict-aliasing -g -Wall -Wno-attribute-warning -Wno-unused-but-set-variable -MMD $(INCLUDES)
+CFLAGS ?= -std=c99 -O2 -fno-strict-aliasing -g -Wall -Wno-attribute-warning -Wno-unused-but-set-variable -MMD $(INCLUDES)
 LDFLAGS ?= -shared
 LIBS ?=
 
 ifdef CONFIG_WINDOWS
-	CC = i686-w64-mingw32-gcc
-	WINDRES = i686-w64-mingw32-windres
-	CFLAGS += -Duint32_t=int -Duint8_t="unsigned char"
+    CC = i686-w64-mingw32-gcc
+    WINDRES = i686-w64-mingw32-windres
+    CFLAGS += -Duint8_t="unsigned char" \
+              -Duint16_t="unsigned short int" \
+              -Duint32_t="int" \
+              -Duint64_t="unsigned long long" \
+              -Din_addr_t="uint32_t"
     LDFLAGS += -mconsole
     LDFLAGS += -Wl,--nxcompat,--dynamicbase
     CURL_CFLAGS = -static -static-libgcc -DCURL_STATIC
@@ -51,6 +63,12 @@ ifdef CONFIG_WINDOWS
             -static -static-libgcc
 else
     CFLAGS += -fPIC -fvisibility=hidden
+ifeq ($(wildcard deps/$(CPU)/curl/lib/libcurl.a),)
+    # no bundled static libs for this CPU (e.g. aarch64 / Raspberry Pi):
+    # link the system libcurl instead (apt install libcurl4-openssl-dev)
+    CFLAGS += -DHAVE_CURL $(shell pkg-config --cflags libcurl)
+    LIBS += $(shell pkg-config --libs libcurl)
+else
     CURL_CFLAGS ?= -Ideps/$(CPU)/curl/include
     CFLAGS += -DHAVE_CURL $(CURL_CFLAGS) -DCURL_STATICLIB \
               -Ideps/$(CPU)/openssl/include \
@@ -59,6 +77,7 @@ else
               deps/$(CPU)/openssl/lib/libssl.a \
               deps/$(CPU)/openssl/lib/libcrypto.a \
               deps/$(CPU)/zlib/lib/libz.a
+endif
 endif
 
 CFLAGS += -DC_ONLY
@@ -70,7 +89,7 @@ OBJS := g_chase.o g_cmds.o g_combat.o g_func.o g_items.o g_main.o g_misc.o g_net
 g_phys.o g_save.o g_spawn.o g_svcmds.o g_target.o g_tdm_client.o g_tdm_cmds.o \
 g_tdm_core.o g_tdm_curl.o g_tdm_macros.o g_tdm_stats.o g_tdm_vote.o g_trigger.o \
 g_utils.o g_weapon.o mt19937.o p_client.o p_hud.o p_menu.o p_view.o p_weapon.o \
-g_tdm_votemenu.o q_shared.o
+g_tdm_votemenu.o q_shared.o g_mh.o g_mh_json.o g_mh_live.o
 
 ifdef CONFIG_WINDOWS
     CPU := x86
@@ -96,7 +115,7 @@ all: $(TARGET)
 
 default: all
 
-.PHONY: all default clean strip
+.PHONY: all default clean strip install
 
 # Define V=1 to show command line.
 ifdef V
@@ -108,6 +127,13 @@ else
 endif
 
 -include $(OBJS:.o=.d)
+
+# the files with the version in them: built again when only the version changed
+g_tdm_core.o g_tdm_curl.o: .version
+.version: FORCE
+	@echo '$(VER) $(REV)' | cmp -s - $@ || echo '$(VER) $(REV)' > $@
+.PHONY: FORCE
+FORCE:
 
 %.o: %.c
 	$(E) [CC] $@
@@ -123,7 +149,16 @@ $(TARGET): $(OBJS)
 
 clean:
 	$(E) [CLEAN]
-	$(Q)$(RM) *.o *.d $(TARGET)
+	$(Q)$(RM) *.o *.d .version $(TARGET)
+
+# into the folder that has baseq2/ (Linux). A server.cfg that is there stays.
+# q2pro calls aarch64 arm64.
+install: $(TARGET)
+	@test -d "$(Q2DIR)/baseq2" || { echo "usage: make install Q2DIR=<the folder that has baseq2/>"; exit 1; }
+	$(E) [INSTALL] $(Q2DIR)/opentdm
+	$(Q)mkdir -p "$(Q2DIR)/opentdm"
+	$(Q)install -m 755 $(TARGET) "$(Q2DIR)/opentdm/game$(subst aarch64,arm64,$(CPU)).so"
+	$(Q)test -e "$(Q2DIR)/opentdm/server.cfg" || install -m 600 server.cfg.example "$(Q2DIR)/opentdm/server.cfg"
 
 strip: $(TARGET)
 	$(E) [STRIP]

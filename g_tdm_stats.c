@@ -1231,6 +1231,8 @@ void TDM_SetupTeamInfoForPlayer(edict_t *ent, teamplayer_t *info) {
     info->ping = ent->client->ping;
     info->team = ent->client->pers.team;
     info->matchinfo = &current_matchinfo;
+    info->started = true;   // TDM_AddPlayerToMatchinfo clears it for late joiners
+    Q_strncpy(info->identity, ent->client->pers.mh_identity, sizeof(info->identity) - 1);
 
     //user has a preferred joincode they want to always use
     code = Info_ValueForKey(ent->client->pers.userinfo, "joincode");
@@ -1251,7 +1253,7 @@ void TDM_SetupTeamInfoForPlayer(edict_t *ent, teamplayer_t *info) {
 
         //no prefered code, they get random
         do {
-            joincode = genrand_uniform(9999) + 1;
+            joincode = genrand_uniform(9000) + 1000;
         } while (TDM_FindTeamplayerForJoinCode(joincode));
 
         info->joincode = joincode;
@@ -1271,6 +1273,8 @@ void TDM_SetupTeamInfoForPlayer(edict_t *ent, teamplayer_t *info) {
 void TDM_SetupMatchInfoAndTeamPlayers(void) {
     int i;
     edict_t *ent;
+
+    TDM_ResetJoinCodeTries();
 
     current_matchinfo.game_mode = g_gamemode->value;
     current_matchinfo.timelimit = g_match_time->value / 60;
@@ -1333,6 +1337,9 @@ void TDM_SetupMatchInfoAndTeamPlayers(void) {
     } else {
         current_matchinfo.max_players_per_team = teaminfo[TEAM_B].players;
     }
+
+    current_matchinfo.lineup[TEAM_A] = teaminfo[TEAM_A].players;
+    current_matchinfo.lineup[TEAM_B] = teaminfo[TEAM_B].players;
 }
 
 /**

@@ -19,6 +19,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 */
 
 #include "g_local.h"
+#include "g_mh.h"
 
 #define Function(f) {#f, f}
 
@@ -225,9 +226,6 @@ void InitGame(void) {
     // libcurl - proxy address for http access
     g_http_proxy = gi.cvar("g_http_proxy", "", 0);
 
-    // API URL for match events (POST requests)
-    g_api_url = gi.cvar("g_api_url", "", CVAR_ARCHIVE);
-
     // players idle this long will be switched to specs (in seconds)
     g_idle_time = gi.cvar("g_idle_time", "300", 0);
 
@@ -373,19 +371,13 @@ void InitGame(void) {
 
     // ensure it has NOSET if it didn't exist
     g_features = gi.cvar("g_features", "0", CVAR_NOSET);
-    gi.cvar_forceset("g_features",
-            va("%d",
-                    GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE
-                            | GMF_MVDSPEC | GMF_VARIABLE_FPS
-                            | GMF_IPV6_ADDRESS_AWARE));
+    unsigned features = GMF_CLIENTNUM | GMF_WANT_ALL_DISCONNECTS | GMF_PROPERINUSE |
+            GMF_MVDSPEC | GMF_VARIABLE_FPS | GMF_IPV6_ADDRESS_AWARE | GMF_EXTRA_USERINFO;
+    gi.cvar_forceset("g_features", va("%d", features));
 
     // init server features
     sv_features = gi.cvar("sv_features", NULL, 0);
-    if (sv_features) {
-        game.server_features = (int) sv_features->value;
-    } else {
-        game.server_features = 0;
-    }
+    game.server_features = (sv_features) ? (int)sv_features->value : 0;
 
     // allocate memory for the random map lists
     memset(&game.smartmaps, 0, sizeof(smartmap_t) * SM_MAX);
@@ -395,6 +387,7 @@ void InitGame(void) {
         game.smartmaps[i].type = i;
     }
     TDM_LoadSmartMapLists();
+    MH_InitCvars();
     TDM_Init();
 }
 

@@ -36,6 +36,14 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 #endif
 
 #define NAME(e) ((e)->client->pers.netname)
+#define ENTITY(id) (edict_t *)((char *)globals.edicts + (globals.edict_size * (id)))
+#define ENTITY_OFFSET(e) (((char *)e - (char *)globals.edicts) / globals.edict_size)
+#define TEAM(e) (e->client->pers.team)
+#define TEAMMATES(e1, e2) (TEAM(e1) == TEAM(e2))
+
+// loop macros for readability
+#define FOREACH_CLIENT(ent) for (ent = g_edicts + 1; ent <= g_edicts + game.maxclients; ent++)
+#define FOREACH_NONPLAYER_ENTITY(ent) for (ent = g_edicts + 1 + game.maxclients; ent < g_edicts + globals.num_edicts; ent++)
 
 // protocol bytes that can be directly added to messages
 #define SVC_MUZZLEFLASH    1
@@ -770,7 +778,6 @@ extern cvar_t *g_http_proxy;
 extern cvar_t *g_http_debug;
 extern cvar_t *g_http_path;
 extern cvar_t *g_http_domain;
-extern cvar_t *g_api_url;
 extern cvar_t *g_playerconfig_enabled;
 extern cvar_t *g_debug_spawns;
 extern cvar_t *g_maplistfile;
@@ -1117,6 +1124,15 @@ struct teamplayer_s {
     unsigned       deaths;
     unsigned       telefrags;
 
+    // frames spent on the team while the match was running (not in timeout)
+    unsigned       played_frames;
+
+    // MegaHealth account of this player (empty if not identified)
+    char           identity[48];   // MegaHealth per-connection identity token
+
+    // in the match from the start (false: joined later, e.g. invited sub)
+    qboolean       started;
+
     // individual weapons
     unsigned       shots_fired[TDMG_MAX];
     unsigned       shots_hit[TDMG_MAX];
@@ -1148,6 +1164,8 @@ struct teamplayer_s {
     //preserved for joincode
     edict_t        *saved_entity;
     gclient_t      *saved_client;
+    unsigned       dropped_at;      // unix time they disconnected
+    qboolean       extra_time;      // got extra time to identify since then
 
     //link to matchinfo
     matchinfo_t    *matchinfo;
@@ -1173,6 +1191,7 @@ struct matchinfo_s {
     int             num_teamplayers;
     qboolean        is1v1;
     int             max_players_per_team;
+    int             lineup[MAX_TEAMS];      // players per team at match start
 };
 
 extern matchinfo_t	current_matchinfo;
@@ -1186,6 +1205,10 @@ typedef struct {
     char names_underscore[512]; // "Player1_Player2_Player3" format (for filenames)
     int count;
 } team_roster_t;
+
+// both teams' names in a demo name (4v4 with the longest names is 126); the
+// whole path has to fit MH_MAX_PATH and q2pro's MAX_OSPATH (256)
+#define MAX_DEMO_PLAYERS_LENGTH 130
 
 /**
  * Structure to hold rosters for all teams in a match
@@ -1238,6 +1261,8 @@ typedef struct vote_s {
     int             weapon_timer;
     int             timeoutlimit;
     int             timeoutcaptain;
+    edict_t         *swap1;
+    edict_t         *swap2;
 } vote_t;
 
 /**
@@ -1465,6 +1490,22 @@ typedef struct {
     tdm_download_t download;
     playerconfig_t config;
     unsigned       uniqueid;
+
+    // MegaHealth identity (see g_mh.c)
+    int            mh_status;               // mh_status_t
+    char           mh_wanted_name[16];      // name from userinfo, before masking
+    char           mh_identity[48];         // per-connection token from link/poll, set once verified
+    unsigned       mh_identity_expires;     // unix time to identify again (0 = never)
+    char           mh_nicks[4][16];         // nicks owned by the verified user
+    int            mh_check_seq;            // to ignore stale check answers
+    unsigned       mh_check_sent;           // unix time the name was last checked
+    char           mh_link_token[64];       // site link request we poll for (empty = none)
+    char           mh_link_code[8];         // 6 digit code shown to the player
+    unsigned       mh_link_expires;         // unix time the link code expires
+    unsigned       mh_link_next;            // unix time of next poll / reminder
+    unsigned       mh_link_reminded;        // unix time of last on-screen reminder
+    int            mh_link_seq;             // to ignore stale link answers
+    qboolean       mh_link_busy;            // start/poll request in flight
     int            userflags;
     qboolean       weaponhud;             // show weap/ammo counts on screen
     int            weaponhud_offset_x;    // right/left offset from right side
@@ -1485,6 +1526,8 @@ typedef struct {
     timer_state_t  timer1;
     timer_state_t  timer2;
 } client_persistent_t;
+
+void G_SetNetname(edict_t *ent, const char *name);
 
 typedef struct {
     int            enterframe;            // level.framenum the client entered the game
