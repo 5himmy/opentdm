@@ -67,6 +67,11 @@ qboolean MH_ReplaceEnd(FILE *f, const char *path);
 // a match MVD was closed: upload it for this match_id once q2pro let go of it
 void MH_QueueDemoUpload(const char *path, const char *match_id);
 
+// the running match's demo: cur while it records, final once it is closed. If
+// the server dies in between, the next start repairs and uploads it
+void MH_DemoRecording(const char *cur, const char *final, const char *match_id);
+void MH_DemoClosed(void);
+
 // "identify" client command: show the website code again
 void MH_Identify_f(edict_t *ent);
 

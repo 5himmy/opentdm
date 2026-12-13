@@ -416,6 +416,19 @@ edict_t* TDM_ClosestTeammate(edict_t *ent) {
 }
 
 /**
+ * The recording's file now, and its name once it is closed. q2pro writes demos
+ * under homedir when it is set, not under the current directory.
+ */
+static void TDM_MVDPaths(char *cur, char *final, size_t size) {
+    const server_demo_t *d = &game.mvd;
+
+    Com_sprintf(cur, size, "%s/demos/%s.mvd2%s", MH_GameDir(), d->tempname,
+            d->compressed ? ".gz" : "");
+    Com_sprintf(final, size, "%s/demos/%s.mvd2%s", MH_GameDir(), d->filename,
+            d->compressed ? ".gz" : "");
+}
+
+/**
  * A match has just started (end of countdown)
  */
 void TDM_BeginMatch(void) {
@@ -442,6 +455,12 @@ void TDM_BeginMatch(void) {
 
     // the match is live on the MegaHealth site from now on
     MH_MatchStarted();
+    if (game.mvd.recording) {
+        char cur[MH_MAX_PATH], final[MH_MAX_PATH];
+
+        TDM_MVDPaths(cur, final, sizeof(cur));
+        MH_DemoRecording(cur, final, current_matchinfo.match_id);
+    }
 
     //should already be 0, check this is needed
     teaminfo[TEAM_A].score = teaminfo[TEAM_B].score = 0;
@@ -2653,28 +2672,20 @@ void TDM_RecordMVD(void) {
  * Stop recording a multi-view demo
  */
 void TDM_StopMVD(void) {
-    cvar_t *mod = NULL;
     char cur[MH_MAX_PATH];
     char final[MH_MAX_PATH];
-    server_demo_t *d;
 
     if (!game.mvd.recording) {
         return;
     }
 
-    d = &game.mvd;
     gi.cprintf(NULL, PRINT_HIGH, "Stopping MVD\n");
     gi.AddCommandString("mvdstop\n");
-    // q2pro writes demos under homedir when it is set, not under the
-    // current directory
-    (void)mod;
-    Com_sprintf(cur, sizeof(cur), "%s/demos/%s.mvd2%s", MH_GameDir(),
-            d->tempname, (d->compressed) ? ".gz" : "");
-    Com_sprintf(final, sizeof(final), "%s/demos/%s.mvd2%s", MH_GameDir(),
-            d->filename, (d->compressed) ? ".gz" : "");
+    TDM_MVDPaths(cur, final, sizeof(cur));
     // renaming the open file is fine on POSIX: q2pro keeps writing to it
     rename(cur, final);
     MH_QueueDemoUpload(final, current_matchinfo.match_id);
+    MH_DemoClosed();
     memset(&game.mvd, 0x0, sizeof(server_demo_t));
 }
 

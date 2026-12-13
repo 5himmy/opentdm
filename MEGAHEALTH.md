@@ -104,7 +104,9 @@ Match demos: `sv_mvd_enable` is latched, so set it in `server.cfg` before the fi
 map (or on the command line). When a match ends the mod uploads its `.mvd2`
 to the site, one at a time and speed capped. Pending uploads are kept in
 `<game>/demos/mh_uploads.txt` and retried after a restart; while the site is down
-they wait.
+they wait. If the server dies in the middle of a match, the next start repairs the
+demo of that match and uploads it too (the last seconds can be missing);
+`<game>/demos/mh_recording.txt` says which one it is.
 
 Live matches: every match is shown on the site while it is played (settings,
 teams, clock, score, frags) and always gets an end, also when the server quits

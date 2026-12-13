@@ -1011,6 +1011,10 @@ void MH_RunFrame(void) {
  * take any (down, unreachable, disk full, daily limit) all of them wait, as
  * long as it takes. Only an answer about the demo itself counts as a try (404
  * until the match's events have arrived).
+ *
+ * While a match is recorded, demos/mh_recording.txt says which file is whose
+ * ("match_id<TAB>path now<TAB>path when closed"). Still there at the start: the
+ * server died in that match, its demo is repaired and queued like the others.
  */
 
 #define MH_MAX_DEMO_QUEUE   512
@@ -1051,7 +1055,7 @@ const char *MH_GameDir(void) {
  * Write to a new file next to path, MH_ReplaceEnd puts it in its place.
  */
 FILE *MH_ReplaceBegin(const char *path) {
-    return fopen(va("%s.new", path), "w");
+    return fopen(va("%s.new", path), "wb");
 }
 
 /**
@@ -1105,16 +1109,110 @@ static void MH_SaveDemoQueue(void) {
     }
 }
 
-static void MH_LoadDemoQueue(void) {
+static const char *MH_RecordingFile(void) {
+    return va("%s/demos/mh_recording.txt", MH_GameDir());
+}
+
+void MH_DemoClosed(void) {
+    remove(MH_RecordingFile());
+}
+
+#define MVD_MAX_MSG     0x8000      // q2pro's MAX_MSGLEN
+
+/**
+ * Copy a demo the server didn't get to close, up to the last message that is
+ * there as a whole, and end it the way q2pro does. Without that it plays too,
+ * but stops with an error. An MVD is "MVD2", then messages: a 16 bit length
+ * (little endian) and that many bytes; length 0 is the end.
+ */
+static qboolean MH_RepairDemo(const char *from, const char *to) {
+    static unsigned char msg[2 + MVD_MAX_MSG];
+    FILE *in, *out;
+    size_t len;
+    int n = 0;
+
+    in = fopen(from, "rb");
+    if (!in) {
+        return false;
+    }
+    if (fread(msg, 1, 4, in) != 4 || memcmp(msg, "MVD2", 4)) {
+        fclose(in);
+        return false;
+    }
+    out = MH_ReplaceBegin(to);
+    if (out) {
+        fwrite("MVD2", 1, 4, out);
+        while (fread(msg, 1, 2, in) == 2) {
+            len = msg[0] | (msg[1] << 8);
+            if (!len || len > MVD_MAX_MSG || fread(msg + 2, 1, len, in) != len) {
+                break;
+            }
+            fwrite(msg, 1, 2 + len, out);
+            n++;
+        }
+        fwrite("\0\0", 1, 2, out);
+    }
+    fclose(in);
+    if (!MH_ReplaceEnd(out, to)) {
+        return false;
+    }
+    if (!n) {
+        remove(to);
+        return false;
+    }
+    remove(from);
+    return true;
+}
+
+/** The last run ended in the middle of a match: save its demo. */
+static void MH_RecoverDemo(void) {
+    char line[MH_MAX_PATH * 2 + 64];
+    char *cur, *final, *nl;
+    FILE *f;
+    int i;
+
+    f = fopen(MH_RecordingFile(), "r");
+    if (!f) {
+        return;
+    }
+    if (!fgets(line, sizeof(line), f)) {
+        line[0] = '\0';
+    }
+    fclose(f);
+    MH_DemoClosed();
+
+    nl = strchr(line, '\n');
+    cur = strchr(line, '\t');
+    final = cur ? strchr(cur + 1, '\t') : NULL;
+    if (!nl || !final) {
+        return;
+    }
+    *nl = *cur++ = *final++ = '\0';
+
+    for (i = 0; i < demo_count; i++) {
+        if (!strcmp(demo_queue[i].path, final)) {
+            return;     // it was closed and queued, only this file was left
+        }
+    }
+    if (MH_RepairDemo(cur, final)) {
+        gi.dprintf("MegaHealth: demo of match %s was cut off by a crash, repaired.\n", line);
+    } else {
+        f = fopen(final, "rb");     // closed, but not queued yet?
+        if (!f) {
+            gi.dprintf("MegaHealth: demo of match %s was cut off by a crash, can't repair %s\n",
+                    line, cur);
+            return;
+        }
+        fclose(f);
+    }
+    MH_QueueDemoUpload(final, line);
+}
+
+static void MH_ReadDemoQueue(void) {
     FILE *f;
     char line[MH_MAX_PATH + 64];
     char *tab, *nl;
     mh_demo_t *d;
-
-    if (demo_loaded) {
-        return;
-    }
-    demo_loaded = true;
 
     f = fopen(MH_DemoQueueFile(), "r");
     if (!f) {
@@ -1139,6 +1237,34 @@ static void MH_LoadDemoQueue(void) {
     fclose(f);
     if (demo_count) {
         gi.dprintf("MegaHealth: %d demo upload(s) pending.\n", demo_count);
+    }
+}
+
+/** What the last run left (once per process). */
+static void MH_LoadDemoQueue(void) {
+    if (demo_loaded) {
+        return;
+    }
+    demo_loaded = true;
+    MH_ReadDemoQueue();
+    MH_RecoverDemo();
+}
+
+void MH_DemoRecording(const char *cur, const char *final, const char *match_id) {
+    char path[MH_MAX_PATH];
+    FILE *f;
+
+    if (!MH_Active() || !mh_demo_upload->value || !match_id[0]) {
+        return;
+    }
+    MH_LoadDemoQueue();     // before this replaces what the last run left
+    Q_strncpy(path, MH_RecordingFile(), sizeof(path) - 1);
+    f = MH_ReplaceBegin(path);
+    if (f) {
+        fprintf(f, "%s\t%s\t%s\n", match_id, cur, final);
+    }
+    if (!MH_ReplaceEnd(f, path)) {
+        gi.dprintf("MegaHealth: can't write %s\n", path);
     }
 }
 
