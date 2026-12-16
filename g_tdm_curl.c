@@ -1081,8 +1081,8 @@ static const char *weapon_names[] = {
 /**
  * Send full match stats to web API at end of match
  */
-static qboolean HTTP_BuildMatchStats(matchinfo_t *match, qboolean forfeit,
-        const char *status, char *payload, size_t payload_size)
+static qboolean HTTP_BuildMatchStats(matchinfo_t *match, char *payload,
+        size_t payload_size)
 {
     unsigned i, w;
     cvar_t *hostname;
@@ -1096,8 +1096,6 @@ static qboolean HTTP_BuildMatchStats(matchinfo_t *match, qboolean forfeit,
     char escaped_host[1024];
     char escaped_map[sizeof(match->mapname) * 6];
     char escaped_demo[sizeof(game.mvd.filename) * 6];
-    char escaped_team_a[sizeof(match_rosters.team_a.names) * 6];
-    char escaped_team_b[sizeof(match_rosters.team_b.names) * 6];
     int total_damage_dealt, total_damage_received;
 
     if (!match || !match->teamplayers) {
@@ -1110,46 +1108,29 @@ static qboolean HTTP_BuildMatchStats(matchinfo_t *match, qboolean forfeit,
     JSON_Escape(escaped_host, sizeof(escaped_host), hostname->string);
     JSON_Escape(escaped_map, sizeof(escaped_map), match->mapname);
     JSON_Escape(escaped_demo, sizeof(escaped_demo), game.mvd.filename);
-    JSON_Escape(escaped_team_a, sizeof(escaped_team_a), match_rosters.team_a.names);
-    JSON_Escape(escaped_team_b, sizeof(escaped_team_b), match_rosters.team_b.names);
 
     p = payload;
     remaining = payload_size;
 
-    // Start JSON - match metadata
+    // Start JSON - match metadata. How the match ended (status, score,
+    // winner) is in the end event around it (MH_MatchEnded), the match id in
+    // the batch: not repeated here.
     written = snprintf(p, remaining,
         "{"
-        "\"event\":\"MATCH_ENDED\","
-        "\"match_id\":\"%s\","
         "\"server\":\"%s\","
         "\"map\":\"%s\","
         "\"mode\":%d,"
         "\"timelimit\":%d,"
-        "\"status\":\"%s\","
-        "\"forfeit\":%s,"
         "\"demo\":\"%s\","
         "\"lineup\":{\"a\":%d,\"b\":%d},"
-        "\"teams\":{"
-            "\"a\":{\"name\":\"%s\",\"score\":%d},"
-            "\"b\":{\"name\":\"%s\",\"score\":%d}"
-        "},"
-        "\"winner\":\"%s\","
         "\"players\":[",
-        match->match_id,
         escaped_host,
         escaped_map,
         match->game_mode,
         match->timelimit,
-        status,
-        forfeit ? "true" : "false",
         escaped_demo,
         match->lineup[TEAM_A],
-        match->lineup[TEAM_B],
-        escaped_team_a,
-        match->scores[TEAM_A],
-        escaped_team_b,
-        match->scores[TEAM_B],
-        MH_Winner(match, status)
+        match->lineup[TEAM_B]
     );
 
     if (written < 0 || (size_t)written >= remaining) {
@@ -1300,12 +1281,11 @@ static qboolean HTTP_BuildMatchStats(matchinfo_t *match, qboolean forfeit,
  * A match is over (any reason): build the end of match stats and hand them to
  * the MegaHealth live match stream, which sends them with the end event.
  */
-void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit,
-        const char *status)
+void HTTP_PostMatchEndWithStats(matchinfo_t *match, const char *status)
 {
     static char payload[MH_STATS_MAX];
 
-    if (!HTTP_BuildMatchStats(match, forfeit, status, payload, sizeof(payload))) {
+    if (!HTTP_BuildMatchStats(match, payload, sizeof(payload))) {
         payload[0] = '\0';
     }
     MH_MatchEnded(match, status, payload[0] ? payload : NULL);
@@ -1404,9 +1384,7 @@ void HTTP_ResolveOTDMServer(void) {
 /**
  *
  */
-void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit,
-        const char *status) {
-    (void)forfeit;
+void HTTP_PostMatchEndWithStats(matchinfo_t *match, const char *status) {
     MH_MatchEnded(match, status, NULL);
 }
 int HTTP_ApiPostSync(const char *base_url, const char *path,

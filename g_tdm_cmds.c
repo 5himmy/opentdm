@@ -208,7 +208,7 @@ void TDM_Timelimit_f(edict_t *ent) {
     g_match_time = gi.cvar_set("g_match_time", seconds);
 
     if (tdm_match_status >= MM_PLAYING && tdm_match_status < MM_SCOREBOARD) {
-        current_matchinfo.timelimit = g_match_time->value / 60;
+        current_matchinfo.timelimit = g_match_time->value;
         level.match_end_framenum = level.match_start_framenum
                 + SECS_TO_FRAMES(g_match_time->value);
     }

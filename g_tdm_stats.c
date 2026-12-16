@@ -878,8 +878,10 @@ void TDM_ItemsStats_f(edict_t *ent, matchinfo_t *m_info, teamplayer_t *p_info) {
     }
     strcat(stats, extra);
     gi.cprintf(ent, PRINT_HIGH, "%s", stats);
-    // send one to the server console as well (to include in server demos)
-    gi.cprintf(NULL, PRINT_HIGH, "%s", stats);
+    // one for the server console as well, the demo's stats are in it already
+    if (!ent->client->pers.mvdclient) {
+        gi.cprintf(NULL, PRINT_HIGH, "%s", stats);
+    }
 }
 
 /**
@@ -989,8 +991,10 @@ void TDM_GeneralStats_f(edict_t *ent, matchinfo_t *m_info, teamplayer_t *p_info,
     }
     strcat(stats, va("\n"));
     gi.cprintf(ent, PRINT_HIGH, "%s", stats);
-    // send one to the server console as well (to include in server demos)
-    gi.cprintf(NULL, PRINT_HIGH, "%s", stats);
+    // one for the server console as well, the demo's stats are in it already
+    if (!ent->client->pers.mvdclient) {
+        gi.cprintf(NULL, PRINT_HIGH, "%s", stats);
+    }
 }
 
 /**
@@ -1029,6 +1033,32 @@ void TDM_Stats_f(edict_t *ent, matchinfo_t *m_info) {
 
     TDM_ItemsStats_f(ent, m_info, p_info);
     TDM_GeneralStats_f(ent, m_info, p_info, p_info->team);
+}
+
+/**
+ * Print the stats of one player of the match into the server demo (MVD).
+ *
+ * q2pro leaves out what is printed to players (sv_mvd_nomsgs) and never records
+ * the console, only what its own dummy client gets: whoever watches the demo
+ * sees that. One player per call, all of a big match at once could be too much
+ * for one demo message.
+ */
+void TDM_MVDStats(matchinfo_t *m_info, int num) {
+    edict_t *ent;
+    teamplayer_t *p_info;
+
+    if (!game.mvd.recording || num < 0 || num >= m_info->num_teamplayers) {
+        return;
+    }
+    p_info = &m_info->teamplayers[num];
+
+    FOREACH_CLIENT(ent) {
+        if (ent->inuse && ent->client->pers.mvdclient) {
+            TDM_ItemsStats_f(ent, m_info, p_info);
+            TDM_GeneralStats_f(ent, m_info, p_info, p_info->team);
+            return;
+        }
+    }
 }
 
 /**
@@ -1277,7 +1307,7 @@ void TDM_SetupMatchInfoAndTeamPlayers(void) {
     TDM_ResetJoinCodeTries();
 
     current_matchinfo.game_mode = g_gamemode->value;
-    current_matchinfo.timelimit = g_match_time->value / 60;
+    current_matchinfo.timelimit = g_match_time->value;
     strcpy(current_matchinfo.mapname, level.mapname);
     strcpy(current_matchinfo.teamnames[TEAM_A], teaminfo[TEAM_A].name);
     strcpy(current_matchinfo.teamnames[TEAM_B], teaminfo[TEAM_B].name);

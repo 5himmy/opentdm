@@ -7,8 +7,7 @@ void HTTP_Shutdown (void);
 qboolean HTTP_QueueDownload (tdm_download_t *d);
 void HTTP_ResolveOTDMServer (void);
 // a match is over: builds the stats and hands them to MH_MatchEnded
-void HTTP_PostMatchEndWithStats(matchinfo_t *match, qboolean forfeit,
-        const char *status);
+void HTTP_PostMatchEndWithStats(matchinfo_t *match, const char *status);
 // blocking POST (shutdown only), returns the HTTP status or 0
 int HTTP_ApiPostSync(const char *base_url, const char *path,
         const char *bearer, const char *json, long timeout_secs);

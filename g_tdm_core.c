@@ -1386,7 +1386,7 @@ void TDM_ReportUnfinished(const char *status) {
     current_matchinfo.winning_team = TEAM_SPEC;
     current_matchinfo.scores[TEAM_A] = teaminfo[TEAM_A].score;
     current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
-    HTTP_PostMatchEndWithStats(&current_matchinfo, false, status);
+    HTTP_PostMatchEndWithStats(&current_matchinfo, status);
 }
 
 /**
@@ -1504,7 +1504,7 @@ static void TDM_FinishMatch(qboolean aborted) {
     current_matchinfo.scores[TEAM_B] = teaminfo[TEAM_B].score;
 
     // Send full match stats to web API
-    HTTP_PostMatchEndWithStats(&current_matchinfo, forfeit, status);
+    HTTP_PostMatchEndWithStats(&current_matchinfo, status);
 
     level.timeout_end_framenum = 0;
     level.match_resume_framenum = 0;
@@ -1770,6 +1770,10 @@ void TDM_CheckTimes(void) {
         int remaining;
 
         remaining = level.match_score_end_framenum - level.framenum;
+
+        // everyone's stats for the demo, one player per frame
+        TDM_MVDStats(&current_matchinfo,
+                (int) SECS_TO_FRAMES(g_intermission_time->value) - remaining - 1);
 
         if (remaining <= 0) {
             TDM_EndIntermission();

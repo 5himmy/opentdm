@@ -1176,7 +1176,7 @@ struct teamplayer_s {
  */
 struct matchinfo_s {
     int             game_mode;
-    int             timelimit;
+    int             timelimit;      // seconds (g_match_time), the last one voted
     int             winning_team;
     int             scores[MAX_TEAMS];
     char            mapname[MAX_QPATH];
