@@ -1,4 +1,11 @@
 ### OpenTDM Makefile ###
+#
+# Sources live in src/. Everything the build produces (objects, dependency
+# files and the library) goes in build-<cpu>/ (eg build-x86_64), and
+# "make release" puts its archive in release-<cpu>/ beside it, so "make clean"
+# just removes those two directories.
+#
+# For verbose output, define V. Example: $ V=1 make
 
 -include .config
 
@@ -25,6 +32,7 @@ endif
 CC ?= gcc
 WINDRES ?= windres
 STRIP ?= strip
+OBJDUMP ?= objdump
 RM ?= rm -f
 
 CFLAGS ?= -std=c99 -O2 -fno-strict-aliasing -g -Wall -Wno-attribute-warning -Wno-unused-but-set-variable -MMD $(INCLUDES)
@@ -34,11 +42,9 @@ LIBS ?=
 ifdef CONFIG_WINDOWS
     CC = i686-w64-mingw32-gcc
     WINDRES = i686-w64-mingw32-windres
-    CFLAGS += -Duint8_t="unsigned char" \
-              -Duint16_t="unsigned short int" \
-              -Duint32_t="int" \
-              -Duint64_t="unsigned long long" \
-              -Din_addr_t="uint32_t"
+    # MinGW's <stdint.h> provides the fixed-width integer types; only
+    # in_addr_t (POSIX, not Winsock) is missing.
+    CFLAGS += -Din_addr_t=uint32_t
     LDFLAGS += -mconsole
     LDFLAGS += -Wl,--nxcompat,--dynamicbase
     CURL_CFLAGS = -static -static-libgcc -DCURL_STATIC
@@ -111,11 +117,18 @@ ifdef CONFIG_32BIT
 	TARGET ?= game$(CPU)-opentdm-$(VER).so
 endif
 
-all: $(TARGET)
+# Set after the blocks above, which can change CPU.
+SRCDIR := src
+BUILDDIR ?= build-$(CPU)
+
+OBJS := $(addprefix $(BUILDDIR)/,$(OBJS))
+OUTPUT := $(BUILDDIR)/$(TARGET)
+
+all: $(OUTPUT)
 
 default: all
 
-.PHONY: all default clean strip install
+.PHONY: all default clean strip check-glibc release install
 
 # Define V=1 to show command line.
 ifdef V
@@ -128,39 +141,92 @@ endif
 
 -include $(OBJS:.o=.d)
 
+$(BUILDDIR):
+	$(Q)mkdir -p $@
+
 # the files with the version in them: built again when only the version changed
-g_tdm_core.o g_tdm_curl.o: .version
-.version: FORCE
+$(BUILDDIR)/g_tdm_core.o $(BUILDDIR)/g_tdm_curl.o: $(BUILDDIR)/.version
+$(BUILDDIR)/.version: FORCE | $(BUILDDIR)
 	@echo '$(VER) $(REV)' | cmp -s - $@ || echo '$(VER) $(REV)' > $@
 .PHONY: FORCE
 FORCE:
 
-%.o: %.c
+$(BUILDDIR)/%.o: $(SRCDIR)/%.c | $(BUILDDIR)
 	$(E) [CC] $@
 	$(Q)$(CC) -c $(CFLAGS) -o $@ $<
 
-%.o: %.rc
+$(BUILDDIR)/%.o: $(SRCDIR)/%.rc | $(BUILDDIR)
 	$(E) [RC] $@
 	$(Q)$(WINDRES) $(RCFLAGS) -o $@ $<
 
-$(TARGET): $(OBJS)
+$(OUTPUT): $(OBJS)
 	$(E) [LD] $@
 	$(Q)$(CC) $(LDFLAGS) -o $@ $^ $(LIBS)
 
 clean:
-	$(E) [CLEAN]
-	$(Q)$(RM) *.o *.d .version $(TARGET)
+	$(E) [CLEAN] $(BUILDDIR)
+	$(Q)$(RM) -r $(BUILDDIR)
+	$(E) [CLEAN] $(RELEASEDIR)
+	$(Q)$(RM) -r $(RELEASEDIR)
 
 # into the folder that has baseq2/ (Linux). A server.cfg that is there stays.
 # q2pro calls aarch64 arm64.
-install: $(TARGET)
+install: $(OUTPUT)
 	@test -d "$(Q2DIR)/baseq2" || { echo "usage: make install Q2DIR=<the folder that has baseq2/>"; exit 1; }
 	$(E) [INSTALL] $(Q2DIR)/opentdm
 	$(Q)mkdir -p "$(Q2DIR)/opentdm"
-	$(Q)install -m 755 $(TARGET) "$(Q2DIR)/opentdm/game$(subst aarch64,arm64,$(CPU)).so"
+	$(Q)install -m 755 $(OUTPUT) "$(Q2DIR)/opentdm/game$(subst aarch64,arm64,$(CPU)).so"
 	$(Q)test -e "$(Q2DIR)/opentdm/server.cfg" || install -m 600 server.cfg.example "$(Q2DIR)/opentdm/server.cfg"
 
-strip: $(TARGET)
-	$(E) [STRIP]
-	$(Q)$(STRIP) $(TARGET)
+strip: $(OUTPUT)
+	$(E) [STRIP] $(OUTPUT)
+	$(Q)$(STRIP) $(OUTPUT)
+
+# A distributable archive: the built library plus every file in config/. Goes
+# in release-<cpu>/ next to build-<cpu>/, and "make clean" removes it with the
+# rest. .tar.gz everywhere except the Windows cross-build, which gets .zip.
+#
+# The files are staged in a directory named after the release and packed from
+# there, so the archive unpacks into one directory instead of over whatever
+# the user happens to be standing in. OpenTDM reads its .cfg files from the
+# game directory itself, not a config/ subdirectory, so everything sits side
+# by side ready to be copied across.
+#
+# The library is NOT stripped. Run "make strip" first for a smaller archive.
+RELEASEDIR ?= release-$(CPU)
+RELEASENAME := opentdm-$(VER)-$(CPU)
+RELEASESTAGE := $(RELEASEDIR)/$(RELEASENAME)
+CONFIGS := $(wildcard config/*)
+
+ifdef CONFIG_WINDOWS
+    RELEASEARCHIVE := $(RELEASEDIR)/$(RELEASENAME).zip
+else
+    RELEASEARCHIVE := $(RELEASEDIR)/$(RELEASENAME).tar.gz
+endif
+
+release: $(RELEASEARCHIVE)
+
+$(RELEASEARCHIVE): $(OUTPUT) $(CONFIGS)
+	$(E) [STAGE] $(RELEASESTAGE)
+	$(Q)$(RM) -r $(RELEASESTAGE)
+	$(Q)mkdir -p $(RELEASESTAGE)
+	$(Q)cp $(OUTPUT) $(RELEASESTAGE)/
+	$(Q)cp $(CONFIGS) $(RELEASESTAGE)/
+	$(E) [PACK] $@
+	$(Q)$(RM) $@
+ifdef CONFIG_WINDOWS
+	$(Q)cd $(RELEASEDIR) && zip -q -r $(RELEASENAME).zip $(RELEASENAME)
+else
+	$(Q)tar -czf $@ -C $(RELEASEDIR) $(RELEASENAME)
+endif
+	$(Q)$(RM) -r $(RELEASESTAGE)
+
+# Show the oldest glibc the library will load on, and the symbols that need
+# it. A library only runs on the glibc it was built against or newer, so a
+# build machine with a newer glibc can raise this without any code change.
+check-glibc: $(OUTPUT)
+	$(Q)v=$$($(OBJDUMP) -T $< | grep -o 'GLIBC_[0-9][0-9.]*' | sort -u -V | tail -n 1); \
+	if [ -z "$$v" ]; then echo "$< doesn't link against glibc"; exit 0; fi; \
+	echo "$< needs glibc $${v#GLIBC_} or newer, for:"; \
+	$(OBJDUMP) -T $< | grep "($$v)" | awk '{print "    " $$NF}' | sort -u
 
