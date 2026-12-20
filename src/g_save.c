@@ -267,6 +267,11 @@ void InitGame(void) {
     // display super low pings around this value instead of their real ping
     g_ping_handicap = gi.cvar("g_ping_handicap", "0", 0);
 
+    // lag compensation for hitscan weapons, see g_antilag.c
+    g_antilag = gi.cvar("g_antilag", "0", 0);
+    g_antilag_maxping = gi.cvar("g_antilag_maxping", "100", 0);
+    g_antilag_interp = gi.cvar("g_antilag_interp", "100", 0);
+
     // allow downloading of player configs on connect
     g_playerconfig_enabled = gi.cvar("g_playerconfig_enabled", "1", CVAR_LATCH);
 

@@ -220,8 +220,10 @@ static void fire_lead(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
 void fire_bullet(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         int kick, int hspread, int vspread, int mod) {
     TDM_BeginDamage();
+    G_AntilagRewind(self);
     fire_lead(self, start, aimdir, damage, kick, TE_GUNSHOT, hspread, vspread,
             mod);
+    G_AntilagRestore();
     TDM_EndDamage();
 }
 
@@ -232,10 +234,12 @@ void fire_shotgun(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         int kick, int hspread, int vspread, int count, int mod) {
     int i;
 
+    G_AntilagRewind(self);
     for (i = 0; i < count; i++) {
         fire_lead(self, start, aimdir, damage, kick, TE_SHOTGUN, hspread,
                 vspread, mod);
     }
+    G_AntilagRestore();
 }
 
 /**
@@ -617,6 +621,7 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
     qboolean water;
 
     TDM_BeginDamage();
+    G_AntilagRewind(self);
 
     VectorMA(start, 8192, aimdir, end);
     VectorCopy(start, from);
@@ -659,6 +664,7 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
         gi.WritePosition(tr.endpos);
         gi.multicast(tr.endpos, MULTICAST_PHS);
     }
+    G_AntilagRestore();
     TDM_EndDamage();
 }
 

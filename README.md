@@ -296,6 +296,12 @@ Value | Description
 
 `g_ping_handicap <integer>` Display super low pings around this value instead of real ping, *default: 0*
 
+`g_antilag <0/1>` Lag compensation for hitscan weapons (machinegun, chaingun, shotguns, railgun): shots hit where the shooter saw the target, *default: 0*
+
+`g_antilag_maxping <integer>` Pings above this many ms are only compensated up to it, so nobody is shot long after taking cover, *default: 100*
+
+`g_antilag_interp <integer>` How many ms behind the latest snapshot clients draw other players, added to the ping, *default: 100*
+
 `g_chat_mode <0/1/2>` How players are allowed to chat
 
 Value | Description

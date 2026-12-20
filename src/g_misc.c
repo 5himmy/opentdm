@@ -1356,6 +1356,7 @@ void teleporter_touch(edict_t *self, edict_t *other, cplane_t *plane,
 
     // unlink to make sure it can't possibly interfere with KillBox
     gi.unlinkentity(other);
+    G_AntilagClear(other);
     VectorCopy(dest->s.origin, other->s.origin);
     VectorCopy(dest->s.origin, other->s.old_origin);
     VectorCopy(dest->s.origin, other->old_origin);

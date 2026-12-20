@@ -27,6 +27,7 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // because we define the full size ones in this file
 #define	GAME_INCLUDE
 #include "game.h"
+#include "g_antilag.h"
 
 // the "gameversion" client command will print this plus compile date
 #define	GAMEVERSION	"OpenTDM"
@@ -759,6 +760,9 @@ extern cvar_t *g_timeout_limit;
 extern cvar_t *g_timeout_captain;
 extern cvar_t *g_highlight_captain;
 extern cvar_t *g_ping_handicap;
+extern cvar_t *g_antilag;
+extern cvar_t *g_antilag_maxping;
+extern cvar_t *g_antilag_interp;
 extern cvar_t *g_tdmflags;
 extern cvar_t *g_itdmflags;
 extern cvar_t *g_1v1flags;
@@ -1561,6 +1565,8 @@ struct gclient_s {
     vec3_t         oldviewangles;
     vec3_t         oldvelocity;
     float          land_velocity;   // hardest landing this server frame (<0), from ClientThink
+
+    antilag_t      antilag;         // position history for lag compensation
 
     unsigned       next_drown_framenum;
     int            old_waterlevel;

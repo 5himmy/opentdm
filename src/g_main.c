@@ -100,6 +100,9 @@ cvar_t *g_timeout_limit;
 cvar_t *g_timeout_captain;
 cvar_t *g_highlight_captain;
 cvar_t *g_ping_handicap;
+cvar_t *g_antilag;
+cvar_t *g_antilag_maxping;
+cvar_t *g_antilag_interp;
 
 cvar_t *g_tdmflags;
 cvar_t *g_itdmflags;
@@ -488,6 +491,7 @@ void G_RunFrame(void) {
     HTTP_RunDownloads();
     TDM_UpdateConfigStrings(false);
     TDM_CheckTimes();
+    G_AntilagRecord();          // the positions this frame's snapshots carry
     ClientEndServerFrames();    // build the playerstate_t for all players
     level.realframenum++;
 
