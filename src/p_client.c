@@ -1824,6 +1824,9 @@ void ClientThink(edict_t *ent, usercmd_t *ucmd) {
         pm.trace = PM_trace;    // adds default parms
         pm.pointcontents = gi.pointcontents;
 
+        qboolean was_airborne = !ent->groundentity;
+        float pre_velocity = ent->velocity[2];
+
         // perform a pmove
         gi.Pmove(&pm);
 
@@ -1852,6 +1855,13 @@ void ClientThink(edict_t *ent, usercmd_t *ucmd) {
         ent->waterlevel = pm.waterlevel;
         ent->watertype = pm.watertype;
         ent->groundentity = pm.groundentity;
+
+        // remember the hardest landing until P_FallingDamage looks at it at
+        // the end of the server frame
+        if (was_airborne && pm.groundentity
+                && pre_velocity < client->land_velocity) {
+            client->land_velocity = pre_velocity;
+        }
 
         if (pm.groundentity) {
             ent->groundentity_linkcount = pm.groundentity->linkcount;

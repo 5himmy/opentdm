@@ -188,6 +188,17 @@ void PMenu_Select(edict_t *ent);
 #define	DAMAGE_FRAMES               SECS_TO_FRAMES(0.5f)
 #define	FALL_FRAMES                 SECS_TO_FRAMES(0.3f)
 
+/*
+ * Landings are measured in ClientThink, once per usercmd, so they come out the
+ * same at any sv_fps. The old once-per-server-frame check missed part of the
+ * impact speed: at sv_fps 10 it read falls 8-18% soft (0.88 on average, but it
+ * varied with where in the 100 ms frame you landed), at sv_fps 40 almost true.
+ * Scaling the true impact by that average keeps the familiar 10 fps feel for
+ * falling damage, the landing view dip and the landing sounds, without the
+ * randomness.
+ */
+#define FALL_DELTA_SCALE            0.88f
+
 // edict->spawnflags
 // these are set with checkboxes on each entity in the map editor
 #define	SPAWNFLAG_NOT_EASY          0x00000100
@@ -1549,6 +1560,7 @@ struct gclient_s {
     float          bobtime;         // so off-ground doesn't change it
     vec3_t         oldviewangles;
     vec3_t         oldvelocity;
+    float          land_velocity;   // hardest landing this server frame (<0), from ClientThink
 
     unsigned       next_drown_framenum;
     int            old_waterlevel;

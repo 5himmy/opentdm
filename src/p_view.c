@@ -487,6 +487,11 @@ void P_FallingDamage(edict_t *ent) {
     float delta;
     int damage;
     vec3_t dir;
+    float land_velocity;
+
+    // consume the landing ClientThink saw this frame, whatever happens below
+    land_velocity = ent->client->land_velocity;
+    ent->client->land_velocity = 0;
 
     if (ent->s.modelindex != 255) {
         return;     // not in the player model
@@ -496,18 +501,18 @@ void P_FallingDamage(edict_t *ent) {
         return;
     }
 
-    if ((ent->client->oldvelocity[2] < 0)
+    if (land_velocity < 0) {
+        delta = land_velocity;
+    } else if ((ent->client->oldvelocity[2] < 0)
             && (ent->velocity[2] > ent->client->oldvelocity[2])
             && (!ent->groundentity)) {
+        // slowed down in the air without landing, e.g. falling into water
         delta = ent->client->oldvelocity[2];
     } else {
-        if (!ent->groundentity) {
-            return;
-        }
-        delta = ent->velocity[2] - ent->client->oldvelocity[2];
+        return;
     }
 
-    delta = delta * delta * 0.0001f;
+    delta = delta * delta * 0.0001f * FALL_DELTA_SCALE;
 
     // never take falling damage if completely underwater
     if (ent->waterlevel == 3) {
