@@ -1069,6 +1069,13 @@ void TDM_BeginCountdown(void) {
     level.match_start_framenum = level.framenum
             + SECS_TO_FRAMES(g_match_countdown->value);
 
+    // in case someone changed cl_updaterate since they joined
+    FOREACH_CLIENT(client) {
+        if (client->inuse && client->client->pers.team) {
+            G_AntilagAskRate(client);
+        }
+    }
+
     // force players to record
     FOREACH_CLIENT(client) {
         if (client->inuse && client->client->pers.team

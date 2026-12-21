@@ -2659,6 +2659,12 @@ void TDM_ShuffleSmartMaps_f(edict_t *ent) {
  * Process TDM commands (from ClientCommand)
  */
 qboolean TDM_Command(const char *cmd, edict_t *ent) {
+    // the client answering our own question, in any match state
+    if (!Q_stricmp(cmd, "antilag_rate")) {
+        G_AntilagRate_f(ent);
+        return true;
+    }
+
     if (ent->client->pers.admin) {
         if (!Q_stricmp(cmd, "forceready") || !Q_stricmp(cmd, "readyall")
                 || !Q_stricmp(cmd, "allready")

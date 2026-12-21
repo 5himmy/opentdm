@@ -300,7 +300,7 @@ Value | Description
 
 `g_antilag_maxping <integer>` Pings above this many ms are only compensated up to it, so nobody is shot long after taking cover, *default: 100*
 
-`g_antilag_interp <integer>` How many ms behind the latest snapshot clients draw other players, added to the ping, *default: 100*
+`g_antilag_interp <integer>` How many ms behind the latest snapshot clients draw other players, added to the ping. -1 works it out for each client from its update rate (100 ms at 10 updates per second, 25 ms at 40). A client without variable FPS support that sets `cl_updaterate` anyway is taken for one that has it and gets too little, *default: -1*
 
 `g_chat_mode <0/1/2>` How players are allowed to chat
 

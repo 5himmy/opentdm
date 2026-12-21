@@ -49,6 +49,8 @@ typedef struct {
 
 void G_AntilagRecord(void);
 void G_AntilagCommand(edict_t *ent);
+void G_AntilagAskRate(edict_t *ent);
+void G_AntilagRate_f(edict_t *ent);
 void G_AntilagClear(edict_t *ent);
 void G_AntilagRewind(edict_t *shooter);
 void G_AntilagRestore(void);

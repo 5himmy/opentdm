@@ -1287,6 +1287,8 @@ void ClientBeginDeathmatch(edict_t *ent) {
                 ent->client->pers.userflags | UF_WEAPON_HUD);
     }
 
+    G_AntilagAskRate(ent);
+
     TDM_UpdateHud(ent, true);
 
     // set timer icons indexes (armor/weapon is set on the fly)

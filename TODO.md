@@ -5,10 +5,9 @@
 Lag compensation for the shotgun, machinegun, super shotgun, chaingun and
 railgun (`g_antilag`, see README). Projectiles are not compensated.
 
-- [ ] Rewinds about 35 ms too far on average at sv_fps 10: shots arrive
-      between server frames, but the rewind counts from the start of the last
-      one. Give each history sample a real timestamp and rewind to
-      `now - ping - g_antilag_interp` in milliseconds.
+- [x] Rewind by real time instead of whole server frames. Measured against
+      what the shooter's client drew: within 3 ms on average from 0 to 100
+      ping, at sv_fps 10 and 40.
 - [ ] Try it in a real match with several players and adjust
       `g_antilag_maxping` / `g_antilag_interp` if needed.
 
@@ -23,5 +22,5 @@ sv_fps 10 to about 110 ms at sv_fps 40. Later, after antilag:
 - [ ] Q2PRO rounds `cl_maxfps` to 1000 / whole milliseconds (120 becomes 125,
       max 125). At sv_fps 40, 125 gives 3.125 moves per server frame, a slight
       unevenness in how others see you move. Check that it doesn't show in play.
-- [ ] Test antilag at sv_fps 40.
+- [x] Test antilag at sv_fps 40.
 - [x] Make falling damage and landing effects the same at any sv_fps.

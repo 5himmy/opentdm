@@ -1451,6 +1451,7 @@ typedef struct {
     qboolean       specinvite[MAX_TEAMS];
     unsigned       mute_frame;      // mute player while game framenum < this
     qboolean       mvdclient;
+    int            update_fps;      // updates/s the client gets, 0 = unknown (g_antilag.c)
     pmenuhnd_t     menu;            // persist across death
 
     // stored values displayed in the menu

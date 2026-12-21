@@ -100,6 +100,59 @@ void G_AntilagCommand(edict_t *ent) {
 }
 
 /**
+ * Ask a client how many updates per second it gets. Only clients that support
+ * a variable server fps have cl_updaterate; the others answer with nothing.
+ */
+void G_AntilagAskRate(edict_t *ent) {
+    if (ent->client->pers.mvdclient) {
+        return;
+    }
+    G_StuffCmd(ent, "cmd antilag_rate $cl_updaterate\n");
+}
+
+/**
+ * The answer to G_AntilagAskRate. Works out the real rate the way q2pro does:
+ * 0 is the full server rate, anything else ends up at a rate that divides it.
+ */
+void G_AntilagRate_f(edict_t *ent) {
+    int server_div, div, a, b, t;
+
+    if (gi.argc() < 2 || !gi.argv(1)[0]) {
+        ent->client->pers.update_fps = 10;
+        return;
+    }
+
+    server_div = SERVER_FPS / 10;
+    div = atoi(gi.argv(1)) / 10;
+    if (!atoi(gi.argv(1))) {
+        div = server_div;
+    }
+    if (div < 1) {
+        div = 1;
+    } else if (div > 6) {
+        div = 6;
+    }
+
+    // greatest common divisor
+    for (a = server_div, b = div; b; a = b, b = t) {
+        t = a % b;
+    }
+    ent->client->pers.update_fps = a * 10;
+}
+
+/**
+ * How far behind the latest snapshot this client draws the others, in ms.
+ */
+static float Antilag_Interp(gclient_t *client) {
+    if (g_antilag_interp->value >= 0) {
+        return g_antilag_interp->value;
+    }
+
+    // clients that haven't answered get the classic 10 updates a second
+    return 1000.0f / (client->pers.update_fps ? client->pers.update_fps : 10);
+}
+
+/**
  * Forget the history of a player, e.g. after a teleport, so nobody is shot
  * at a spot they never walked through. (Respawning clears it too, as the
  * whole client is reset.)
@@ -157,7 +210,7 @@ static qboolean Antilag_FindFrames(unsigned target, int *frame, float *frac) {
  *
  * Commands arrive between server frames, so the rewind is measured in real
  * time from when the shooter's last one came in, not from the last frame:
- * they aimed at the others as they were ping + g_antilag_interp milliseconds before.
+ * they aimed at the others as they were ping + interp milliseconds before.
  */
 void G_AntilagRewind(edict_t *shooter) {
     edict_t *ent;
@@ -181,7 +234,7 @@ void G_AntilagRewind(edict_t *shooter) {
         ping = 0;
     }
 
-    back = ping + g_antilag_interp->value;
+    back = ping + Antilag_Interp(shooter->client);
     if (back <= 0) {
         return;
     }
