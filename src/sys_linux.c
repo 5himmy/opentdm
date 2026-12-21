@@ -1,4 +1,5 @@
 #ifndef _WIN32
+#define _POSIX_C_SOURCE 200809L    // clock_gettime under -std=c99
 #include "g_local.h"
 #include <dirent.h>
 #include <signal.h>
@@ -235,6 +236,16 @@ void Sys_FindClose(void) {
  */
 void Sys_DebugBreak(void) {
     raise(SIGTRAP);
+}
+
+/**
+ * Milliseconds on a clock that never jumps. Only differences mean anything.
+ */
+unsigned Sys_Milliseconds(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (unsigned) ts.tv_sec * 1000u + (unsigned) (ts.tv_nsec / 1000000);
 }
 
 #endif

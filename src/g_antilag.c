@@ -22,8 +22,8 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
  *
  * A player with a high ping sees the others where they were a while ago: half
  * the ping for the snapshot to reach them, plus the time their client spends
- * interpolating between snapshots, plus half the ping for the shot to come
- * back. So they have to lead their shots by a whole ping or more.
+ * interpolating between snapshots (one update), plus half the ping for the
+ * shot to come back. So they have to lead their shots by a whole ping or more.
  *
  * Every server frame we record where each player is. When someone fires a
  * hitscan weapon, the other players are put back to where the shooter saw
@@ -39,6 +39,12 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // a player moving further than this between two frames teleported or was
 // moved by something; don't draw a line between those positions
 #define ANTILAG_MAX_STEP    128
+
+// when each recorded frame was sent, the same for every player
+static struct {
+    int         framenum;
+    unsigned    time;       // Sys_Milliseconds()
+} antilag_frames[ANTILAG_SAMPLES];
 
 static antilag_sample_t *Antilag_Sample(gclient_t *client, int framenum) {
     antilag_sample_t *s;
@@ -64,6 +70,11 @@ void G_AntilagRecord(void) {
     antilag_sample_t *s;
     int i;
 
+    antilag_frames[level.realframenum % ANTILAG_SAMPLES].framenum =
+            level.realframenum;
+    antilag_frames[level.realframenum % ANTILAG_SAMPLES].time =
+            Sys_Milliseconds();
+
     for (i = 0; i < game.maxclients; i++) {
         ent = g_edicts + 1 + i;
         if (!ent->inuse || !ent->client) {
@@ -81,6 +92,14 @@ void G_AntilagRecord(void) {
 }
 
 /**
+ * A usercmd just arrived from this player. Weapons can fire later, at the
+ * start of the next server frame, but they still use the aim of this command.
+ */
+void G_AntilagCommand(edict_t *ent) {
+    ent->client->antilag.cmd_time = Sys_Milliseconds();
+}
+
+/**
  * Forget the history of a player, e.g. after a teleport, so nobody is shot
  * at a spot they never walked through. (Respawning clears it too, as the
  * whole client is reset.)
@@ -94,15 +113,60 @@ void G_AntilagClear(edict_t *ent) {
 }
 
 /**
+ * Find the two recorded frames around the moment TARGET (Sys_Milliseconds)
+ * and how far between them it is. Returns false if the history doesn't reach
+ * that far back.
+ */
+static qboolean Antilag_FindFrames(unsigned target, int *frame, float *frac) {
+    int k, f, latest;
+    unsigned ta, tb;
+
+    // the newest record is the last snapshot sent
+    latest = level.realframenum - 1;
+
+    for (k = 0; k < ANTILAG_SAMPLES - 1; k++) {
+        f = latest - k;
+        if (f < 0 || antilag_frames[f % ANTILAG_SAMPLES].framenum != f) {
+            return false;
+        }
+
+        ta = antilag_frames[f % ANTILAG_SAMPLES].time;
+        if ((int) (target - ta) < 0) {
+            continue;   // recorded after the target, go further back
+        }
+
+        if (k == 0) {
+            // the shooter can't have seen anything newer than the last
+            // snapshot; stay there
+            *frame = f - 1;
+            *frac = 1;
+            return true;
+        }
+
+        tb = antilag_frames[(f + 1) % ANTILAG_SAMPLES].time;
+        *frame = f;
+        *frac = (tb != ta) ? (float) (target - ta) / (float) (tb - ta) : 0;
+        return true;
+    }
+
+    return false;
+}
+
+/**
  * Put every other live player back to where the shooter saw them.
+ *
+ * Commands arrive between server frames, so the rewind is measured in real
+ * time from when the shooter's last one came in, not from the last frame:
+ * they aimed at the others as they were ping + g_antilag_interp milliseconds before.
  */
 void G_AntilagRewind(edict_t *shooter) {
     edict_t *ent;
     gclient_t *cl;
     antilag_t *al;
     antilag_sample_t *a, *b;
-    float ping, back, target, frac;
-    int i, latest, frame;
+    float ping, back, frac;
+    int i, frame;
+    unsigned now;
     vec3_t step;
 
     if (!g_antilag->value || !shooter->client) {
@@ -117,20 +181,17 @@ void G_AntilagRewind(edict_t *shooter) {
         ping = 0;
     }
 
-    // how many frames back the shooter's view of the others is
-    back = (ping + g_antilag_interp->value) / (1000.0f * FRAMETIME);
+    back = ping + g_antilag_interp->value;
     if (back <= 0) {
         return;
     }
 
-    // the newest sample is the last snapshot sent
-    latest = level.realframenum - 1;
-    target = latest - back;
-    frame = (int) floorf(target);
-    frac = target - frame;
+    now = shooter->client->antilag.cmd_time;
+    if (!now) {
+        now = Sys_Milliseconds();
+    }
 
-    // never go further back than the history reaches
-    if (latest - frame >= ANTILAG_SAMPLES - 1) {
+    if (!Antilag_FindFrames(now - (unsigned) back, &frame, &frac)) {
         return;
     }
 

@@ -60,5 +60,19 @@ void Sys_DebugBreak (void) {
     DebugBreak();
 }
 
+/**
+ * Milliseconds on a clock that never jumps. Only differences mean anything.
+ */
+unsigned Sys_Milliseconds (void) {
+    static LARGE_INTEGER freq;
+    LARGE_INTEGER now;
+
+    if (!freq.QuadPart) {
+        QueryPerformanceFrequency(&freq);
+    }
+    QueryPerformanceCounter(&now);
+    return (unsigned) (now.QuadPart * 1000 / freq.QuadPart);
+}
+
 
 #endif

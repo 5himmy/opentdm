@@ -34,6 +34,8 @@ typedef struct {
 typedef struct {
     antilag_sample_t    samples[ANTILAG_SAMPLES];
 
+    unsigned    cmd_time;   // Sys_Milliseconds() of the last usercmd, 0 = none
+
     // while rewound for a shot
     qboolean    rewound;
     vec3_t      saved_origin;
@@ -46,6 +48,7 @@ typedef struct {
 } antilag_t;
 
 void G_AntilagRecord(void);
+void G_AntilagCommand(edict_t *ent);
 void G_AntilagClear(edict_t *ent);
 void G_AntilagRewind(edict_t *shooter);
 void G_AntilagRestore(void);
