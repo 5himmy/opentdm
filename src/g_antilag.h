@@ -41,9 +41,6 @@ typedef struct {
     vec3_t      saved_origin;
     vec3_t      saved_mins;
     vec3_t      saved_maxs;
-    vec3_t      rewound_origin;
-    vec3_t      rewound_mins;
-    vec3_t      rewound_maxs;
     int         saved_linkcount;
 } antilag_t;
 

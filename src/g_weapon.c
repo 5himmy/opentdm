@@ -104,6 +104,8 @@ static void fire_lead(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
     qboolean water = false;
     int content_mask = MASK_SHOT | MASK_WATER;
 
+    G_AntilagRewind(self);
+
     tr = gi.trace(self->s.origin, NULL, NULL, start, self, MASK_SHOT);
     if (!(tr.fraction < 1.0f)) {
         vectoangles(aimdir, dir);
@@ -171,6 +173,9 @@ static void fire_lead(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         }
     }
 
+    // before any damage, which may kill someone and drop their items
+    G_AntilagRestore();
+
     // send gun puff / flash
     if (!((tr.surface) && (tr.surface->flags & SURF_SKY))) {
         if (tr.fraction < 1.0f) {
@@ -220,10 +225,8 @@ static void fire_lead(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
 void fire_bullet(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         int kick, int hspread, int vspread, int mod) {
     TDM_BeginDamage();
-    G_AntilagRewind(self);
     fire_lead(self, start, aimdir, damage, kick, TE_GUNSHOT, hspread, vspread,
             mod);
-    G_AntilagRestore();
     TDM_EndDamage();
 }
 
@@ -234,12 +237,10 @@ void fire_shotgun(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         int kick, int hspread, int vspread, int count, int mod) {
     int i;
 
-    G_AntilagRewind(self);
     for (i = 0; i < count; i++) {
         fire_lead(self, start, aimdir, damage, kick, TE_SHOTGUN, hspread,
                 vspread, mod);
     }
-    G_AntilagRestore();
 }
 
 /**
@@ -621,7 +622,6 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
     qboolean water;
 
     TDM_BeginDamage();
-    G_AntilagRewind(self);
 
     VectorMA(start, 8192, aimdir, end);
     VectorCopy(start, from);
@@ -629,7 +629,9 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
     water = false;
     mask = MASK_SHOT | CONTENTS_SLIME | CONTENTS_LAVA;
     while (ignore) {
+        G_AntilagRewind(self);
         tr = gi.trace(from, NULL, NULL, end, ignore, mask);
+        G_AntilagRestore();
 
         if (tr.contents & (CONTENTS_SLIME | CONTENTS_LAVA)) {
             mask &= ~(CONTENTS_SLIME | CONTENTS_LAVA);
@@ -664,7 +666,6 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
         gi.WritePosition(tr.endpos);
         gi.multicast(tr.endpos, MULTICAST_PHS);
     }
-    G_AntilagRestore();
     TDM_EndDamage();
 }
 

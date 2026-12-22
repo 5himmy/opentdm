@@ -27,8 +27,9 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
  *
  * Every server frame we record where each player is. When someone fires a
  * hitscan weapon, the other players are put back to where the shooter saw
- * them, the shot is traced, and everyone is put back where they really are.
- * All of this happens inside one frame, nobody sees the rewind.
+ * them, the shot is traced, and everyone is put back where they really are
+ * before any damage is done, so whatever a kill drops lands where the victim
+ * really was. All of this happens inside one frame, nobody sees the rewind.
  *
  * g_antilag_maxping caps how far back we go, so a very high ping (or a faked
  * one) can't shoot people long after they took cover.
@@ -291,9 +292,6 @@ void G_AntilagRewind(edict_t *shooter) {
             VectorCopy(b->maxs, ent->maxs);
         }
 
-        VectorCopy(ent->s.origin, al->rewound_origin);
-        VectorCopy(ent->mins, al->rewound_mins);
-        VectorCopy(ent->maxs, al->rewound_maxs);
         al->rewound = true;
 
         gi.linkentity(ent);
@@ -301,16 +299,12 @@ void G_AntilagRewind(edict_t *shooter) {
 }
 
 /**
- * Put everyone back where they really are.
- *
- * The shot was applied while they were rewound, so it may have killed or
- * gibbed someone, which can change their box or move them. Keep whatever the
- * shot did on top of the real position instead of overwriting it.
+ * Put everyone back where they really are. Call this before doing damage: only
+ * traces may happen while the players are rewound.
  */
 void G_AntilagRestore(void) {
     edict_t *ent;
     antilag_t *al;
-    vec3_t moved;
     int i;
 
     for (i = 0; i < game.maxclients; i++) {
@@ -325,14 +319,9 @@ void G_AntilagRestore(void) {
         }
         al->rewound = false;
 
-        VectorSubtract(ent->s.origin, al->rewound_origin, moved);
-        VectorAdd(al->saved_origin, moved, ent->s.origin);
-
-        if (VectorCompare(ent->mins, al->rewound_mins)
-                && VectorCompare(ent->maxs, al->rewound_maxs)) {
-            VectorCopy(al->saved_mins, ent->mins);
-            VectorCopy(al->saved_maxs, ent->maxs);
-        }
+        VectorCopy(al->saved_origin, ent->s.origin);
+        VectorCopy(al->saved_mins, ent->mins);
+        VectorCopy(al->saved_maxs, ent->maxs);
 
         gi.linkentity(ent);
 
