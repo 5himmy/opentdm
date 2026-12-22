@@ -40,6 +40,11 @@ Foundation, Inc., 59 Temple Place - Suite 330, Boston, MA  02111-1307, USA.
 // moved by something; don't draw a line between those positions
 #define ANTILAG_MAX_STEP    128
 
+// Weapons keep firing with the last command when a client stops sending. Count
+// at most this much of its age (ms), enough for a lost packet or two, or a
+// frozen client would go on hitting the others where they were when it froze.
+#define ANTILAG_MAX_CMD_AGE 100
+
 // when each recorded frame was sent, the same for every player
 static struct {
     int         framenum;
@@ -219,7 +224,7 @@ void G_AntilagRewind(edict_t *shooter) {
     antilag_sample_t *a, *b;
     float ping, back, frac;
     int i, frame;
-    unsigned now;
+    unsigned now, cmd_time;
     vec3_t step;
 
     if (!g_antilag->value || !shooter->client) {
@@ -239,12 +244,15 @@ void G_AntilagRewind(edict_t *shooter) {
         return;
     }
 
-    now = shooter->client->antilag.cmd_time;
-    if (!now) {
-        now = Sys_Milliseconds();
+    now = Sys_Milliseconds();
+    cmd_time = shooter->client->antilag.cmd_time;
+    if (!cmd_time) {
+        cmd_time = now;
+    } else if (now - cmd_time > ANTILAG_MAX_CMD_AGE) {
+        cmd_time = now - ANTILAG_MAX_CMD_AGE;
     }
 
-    if (!Antilag_FindFrames(now - (unsigned) back, &frame, &frac)) {
+    if (!Antilag_FindFrames(cmd_time - (unsigned) back, &frame, &frac)) {
         return;
     }
 
