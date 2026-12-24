@@ -103,6 +103,7 @@ cvar_t *g_ping_handicap;
 cvar_t *g_antilag;
 cvar_t *g_antilag_maxping;
 cvar_t *g_antilag_interp;
+cvar_t *g_antilag_debug;
 
 cvar_t *g_tdmflags;
 cvar_t *g_itdmflags;

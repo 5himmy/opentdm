@@ -52,6 +52,15 @@ static struct {
     unsigned    time;       // Sys_Milliseconds()
 } antilag_frames[ANTILAG_SAMPLES];
 
+// what the last rewind did, for g_antilag_debug
+static struct {
+    qboolean    rewound;
+    int         ping;       // the shooter's, before g_antilag_maxping
+    int         interp;
+    int         cmd_age;
+    int         back;       // how old the positions shot at were, all told
+} antilag_shot;
+
 static antilag_sample_t *Antilag_Sample(gclient_t *client, int framenum) {
     antilag_sample_t *s;
 
@@ -225,8 +234,10 @@ void G_AntilagRewind(edict_t *shooter) {
     antilag_sample_t *a, *b;
     float ping, back, frac;
     int i, frame;
-    unsigned now, cmd_time;
+    unsigned now, cmd_time, ta, tb;
     vec3_t step;
+
+    antilag_shot.rewound = false;
 
     if (!g_antilag->value || !shooter->client) {
         return;
@@ -257,11 +268,20 @@ void G_AntilagRewind(edict_t *shooter) {
         return;
     }
 
+    ta = antilag_frames[frame % ANTILAG_SAMPLES].time;
+    tb = antilag_frames[(frame + 1) % ANTILAG_SAMPLES].time;
+    antilag_shot.rewound = true;
+    antilag_shot.ping = shooter->client->ping;
+    antilag_shot.interp = (int) Antilag_Interp(shooter->client);
+    antilag_shot.cmd_age = (int) (now - cmd_time);
+    antilag_shot.back = (int) (now - ta) - (int) (frac * (tb - ta));
+
     for (i = 0; i < game.maxclients; i++) {
         ent = g_edicts + 1 + i;
         if (ent == shooter || !ent->inuse || !(cl = ent->client)) {
             continue;
         }
+        cl->antilag.moved = -1;
         if (ent->solid == SOLID_NOT || ent->deadflag || ent->health <= 0) {
             continue;
         }
@@ -293,6 +313,8 @@ void G_AntilagRewind(edict_t *shooter) {
         }
 
         al->rewound = true;
+        VectorSubtract(ent->s.origin, al->saved_origin, step);
+        al->moved = VectorLength(step);
 
         gi.linkentity(ent);
     }
@@ -328,5 +350,132 @@ void G_AntilagRestore(void) {
         // the rewind and the restore each bumped linkcount; undo that so
         // anyone standing on this player doesn't lose their footing
         ent->linkcount = al->saved_linkcount;
+    }
+}
+
+/**
+ * Whether the world hides all of the victim from the shooter's eyes, going by
+ * where both really are. Looks at the middle, the top, the bottom and both
+ * sides, so a sliver showing past a corner can still count as cover.
+ */
+static qboolean Antilag_InCover(edict_t *shooter, edict_t *victim) {
+    static const float spots[5][2] = {  // sideways, up (-1 to 1)
+        {0, 0}, {0, 0.9f}, {0, -0.9f}, {-0.9f, 0}, {0.9f, 0}
+    };
+    vec3_t eye, mid, dir, right, end;
+    trace_t tr;
+    int i;
+
+    VectorCopy(shooter->s.origin, eye);
+    eye[2] += shooter->viewheight;
+
+    VectorAdd(victim->mins, victim->maxs, mid);
+    VectorMA(victim->s.origin, 0.5f, mid, mid);
+
+    VectorSubtract(mid, eye, dir);
+    VectorSet(right, dir[1], -dir[0], 0);
+    VectorNormalize(right);
+
+    for (i = 0; i < 5; i++) {
+        VectorMA(mid, spots[i][0] * victim->maxs[0], right, end);
+        end[2] += spots[i][1] * 0.5f * (victim->maxs[2] - victim->mins[2]);
+
+        // players aren't in MASK_SOLID, only the world, doors and such
+        tr = gi.trace(eye, NULL, NULL, end, shooter, MASK_SOLID);
+        if (tr.fraction == 1.0f) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+/**
+ * A bullet, pellet or rail is about to hurt someone. Call this after
+ * G_AntilagRestore and before the damage; G_AntilagLogShot prints it.
+ */
+void G_AntilagLogHit(edict_t *shooter, edict_t *victim) {
+    antilag_t *al;
+
+    if (!g_antilag_debug->value || !shooter->client || !victim->client
+            || victim->deadflag) {
+        return;
+    }
+
+    al = &victim->client->antilag;
+    if (!al->log_hits++) {
+        al->log_moved = antilag_shot.rewound ? al->moved : -1;
+        al->log_cover = Antilag_InCover(shooter, victim);
+    }
+}
+
+static const char *Antilag_WeaponName(int mod) {
+    switch (mod) {
+    case MOD_SHOTGUN:
+        return "shotgun";
+    case MOD_SSHOTGUN:
+        return "super shotgun";
+    case MOD_MACHINEGUN:
+        return "machinegun";
+    case MOD_CHAINGUN:
+        return "chaingun";
+    case MOD_RAILGUN:
+        return "railgun";
+    }
+    return "hitscan";
+}
+
+/**
+ * All of a shot has been fired. With g_antilag_debug, print who it hit and
+ * how far everyone was rewound for it to the server console.
+ */
+void G_AntilagLogShot(edict_t *shooter, int mod) {
+    char rewind[128];
+    const char *name, *weapon;
+    edict_t *ent;
+    antilag_t *al;
+    qboolean hit = false;
+    int i;
+
+    if (!g_antilag_debug->value || !shooter->client) {
+        return;
+    }
+
+    name = shooter->client->pers.netname;
+    weapon = Antilag_WeaponName(mod);
+
+    if (antilag_shot.rewound) {
+        Com_sprintf(rewind, sizeof(rewind),
+                "rewound %d ms (ping %d%s, interp %d, cmd age %d)",
+                antilag_shot.back, antilag_shot.ping,
+                antilag_shot.ping > g_antilag_maxping->value ? " capped" : "",
+                antilag_shot.interp, antilag_shot.cmd_age);
+    } else {
+        Com_sprintf(rewind, sizeof(rewind), "no rewind (ping %d)",
+                shooter->client->ping);
+    }
+
+    for (i = 0; i < game.maxclients; i++) {
+        ent = g_edicts + 1 + i;
+        if (!ent->inuse || !ent->client || !ent->client->antilag.log_hits) {
+            continue;
+        }
+
+        al = &ent->client->antilag;
+        gi.dprintf("antilag: %s hit %s, %s x%d, %s, ", name,
+                ent->client->pers.netname, weapon, al->log_hits, rewind);
+        if (al->log_moved >= 0) {
+            gi.dprintf("target moved back %.0f units", al->log_moved);
+        } else {
+            gi.dprintf("target not moved");
+        }
+        gi.dprintf("%s\n", al->log_cover ? ", IN COVER" : "");
+
+        al->log_hits = 0;
+        hit = true;
+    }
+
+    if (!hit && g_antilag_debug->value >= 2) {
+        gi.dprintf("antilag: %s missed, %s, %s\n", name, weapon, rewind);
     }
 }

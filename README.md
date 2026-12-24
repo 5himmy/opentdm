@@ -302,6 +302,8 @@ Value | Description
 
 `g_antilag_interp <integer>` How many ms behind the latest snapshot clients draw other players, added to the ping. -1 works it out for each client from its update rate (100 ms at 10 updates per second, 25 ms at 40). A client without variable FPS support that sets `cl_updaterate` anyway is taken for one that has it and gets too little, *default: -1*
 
+`g_antilag_debug <0/1/2>` Print hitscan shots to the server console: who shot whom, how many ms the shot was rewound, how far that moved the target, and `IN COVER` if the shooter could no longer see them where they really were. 1 prints shots that hit a player, 2 misses too, *default: 0*
+
 `g_chat_mode <0/1/2>` How players are allowed to chat
 
 Value | Description

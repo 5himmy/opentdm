@@ -42,6 +42,12 @@ typedef struct {
     vec3_t      saved_mins;
     vec3_t      saved_maxs;
     int         saved_linkcount;
+
+    // for g_antilag_debug
+    float       moved;      // distance the last rewind put them back, -1 = not
+    int         log_hits;   // bullets or pellets of this shot that hit them
+    float       log_moved;  // moved when the first of those hit
+    qboolean    log_cover;  // the shooter couldn't really see them by then
 } antilag_t;
 
 void G_AntilagRecord(void);
@@ -51,5 +57,7 @@ void G_AntilagRate_f(edict_t *ent);
 void G_AntilagClear(edict_t *ent);
 void G_AntilagRewind(edict_t *shooter);
 void G_AntilagRestore(void);
+void G_AntilagLogHit(edict_t *shooter, edict_t *victim);
+void G_AntilagLogShot(edict_t *shooter, int mod);
 
 #endif // G_ANTILAG_H

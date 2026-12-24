@@ -763,6 +763,7 @@ extern cvar_t *g_ping_handicap;
 extern cvar_t *g_antilag;
 extern cvar_t *g_antilag_maxping;
 extern cvar_t *g_antilag_interp;
+extern cvar_t *g_antilag_debug;
 extern cvar_t *g_tdmflags;
 extern cvar_t *g_itdmflags;
 extern cvar_t *g_1v1flags;

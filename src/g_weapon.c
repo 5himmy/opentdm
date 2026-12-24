@@ -180,6 +180,7 @@ static void fire_lead(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
     if (!((tr.surface) && (tr.surface->flags & SURF_SKY))) {
         if (tr.fraction < 1.0f) {
             if (tr.ent->takedamage) {
+                G_AntilagLogHit(self, tr.ent);
                 T_Damage(tr.ent, self, self, aimdir, tr.endpos, tr.plane.normal,
                         damage, kick, DAMAGE_BULLET, mod);
             } else {
@@ -228,6 +229,7 @@ void fire_bullet(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
     fire_lead(self, start, aimdir, damage, kick, TE_GUNSHOT, hspread, vspread,
             mod);
     TDM_EndDamage();
+    G_AntilagLogShot(self, mod);
 }
 
 /**
@@ -241,6 +243,7 @@ void fire_shotgun(edict_t *self, vec3_t start, vec3_t aimdir, int damage,
         fire_lead(self, start, aimdir, damage, kick, TE_SHOTGUN, hspread,
                 vspread, mod);
     }
+    G_AntilagLogShot(self, mod);
 }
 
 /**
@@ -645,6 +648,7 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
             }
 
             if ((tr.ent != self) && (tr.ent->takedamage)) {
+                G_AntilagLogHit(self, tr.ent);
                 T_Damage(tr.ent, self, self, aimdir, tr.endpos, tr.plane.normal,
                         damage, kick, 0, MOD_RAILGUN);
             }
@@ -667,6 +671,7 @@ void fire_rail(edict_t *self, vec3_t start, vec3_t aimdir, int damage, int kick)
         gi.multicast(tr.endpos, MULTICAST_PHS);
     }
     TDM_EndDamage();
+    G_AntilagLogShot(self, MOD_RAILGUN);
 }
 
 /**

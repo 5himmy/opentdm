@@ -271,6 +271,7 @@ void InitGame(void) {
     g_antilag = gi.cvar("g_antilag", "0", 0);
     g_antilag_maxping = gi.cvar("g_antilag_maxping", "100", 0);
     g_antilag_interp = gi.cvar("g_antilag_interp", "-1", 0);
+    g_antilag_debug = gi.cvar("g_antilag_debug", "0", 0);
 
     // allow downloading of player configs on connect
     g_playerconfig_enabled = gi.cvar("g_playerconfig_enabled", "1", CVAR_LATCH);
